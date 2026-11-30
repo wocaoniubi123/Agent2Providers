@@ -10,3 +10,6 @@
 
 # 签名私钥（默认落 ~/.agent2api/，但有人会 --key 指到仓库里）
 *.key.json
+
+# 本地 agent 指令文件（只在本机用，不入库）
+/AGENTS.md
