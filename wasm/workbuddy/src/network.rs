@@ -50,13 +50,14 @@ pub fn open(
 /// 对话正文的最大字节数。与宿主 `workbuddy_http.rs` 的 `MAX_BODY` 必须一致：
 /// 插件写进资源、宿主取回发送，两道上限不一致时中间会有一段「插件放行、
 /// 宿主拒绝」的死区（先前 8 MB / 14 MB 就留下过 6 MB 空档）。
-/// 现已统一为 15 MiB（宿主侧同为 15 MiB；上游取 14 MiB，本 fork 保留 15）。
-const MAX_CHAT_BODY: usize = 15 * 1024 * 1024;
+/// 上游自本批起改为跟随 SDK 的 `MAX_MESSAGE`（128 MiB），并由宿主通过
+/// `a2a_message_limit` 读取插件声明协商上限；128 MiB 比本 fork 原取值的 15 MiB 更宽，采纳上游。
+const MAX_CHAT_BODY: usize = agent2api_wasm_sdk::MAX_MESSAGE;
 /// 中小正文直接内联发出以兼容旧版宿主固定入口，大正文走分片资源通道避免撑爆实例内存。
 ///
-/// 4 MiB 是安全上限：内联走 `open_raw`，正文 base64 后塞进宿主调用的 params，
-/// 而 SDK 的 `MAX_MESSAGE` 是 16 MiB（见 `wasm/sdk/src/abi.rs`）——4 MiB 原始
-/// 约 5.3 MiB 编码，提到 12 MiB 就会撞上限。
+/// 4 MiB 是保守取值：内联走 `open_raw`，正文 base64 后塞进宿主调用的 params，
+/// 而 SDK 的 `MAX_MESSAGE` 现在是 128 MiB（见 `wasm/sdk/src/abi.rs`）——4 MiB 原始
+/// 约 5.3 MiB 编码，仍留足余量。
 const INLINE_CHAT_BODY: usize = 4 * 1024 * 1024;
 
 struct SizeCounter {

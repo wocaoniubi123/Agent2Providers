@@ -43,8 +43,8 @@ pub fn open(
 }
 /// 对话正文的最大字节数。与宿主 `workbuddy_http.rs` 的 `MAX_BODY` 对齐：
 /// 两道上限不一致时中间会出现「插件放行、宿主拒绝」的死区。
-/// 上游取 14 MiB，本 fork 与国内版一起统一到 15 MiB。
-const MAX_CHAT_BODY: usize = 15 * 1024 * 1024;
+/// 上游自本批起改为跟随 SDK 的 `MAX_MESSAGE`（128 MiB）并由宿主协商，比本 fork 原取值的 15 MiB 更宽，采纳上游。
+const MAX_CHAT_BODY: usize = agent2api_wasm_sdk::MAX_MESSAGE;
 fn chat_transport_error(mut error: Error) -> Error {
     let preserve = matches!(
         error.code.as_deref(),
