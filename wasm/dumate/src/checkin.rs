@@ -312,6 +312,9 @@ pub fn claim_desktop() -> Result<Value> {
 /// 默认签到入口：一次把 web 端与桌面端两份都签掉。
 /// 两端在官方是独立的账，任何一端失败都不影响另一端。
 /// 返回结构沿用原 report 字段，额外挂一个 desktop 子对象，便于网关逐端展示。
+/// 保留双端合并入口，日常签到不走这里（桌面端一次拿满更省一次请求）。
+/// 留着的用途：万一桌面端档位不可用，把 lib.rs 的入口改回本函数即可退到 web 端拿 200。
+#[allow(dead_code)]
 pub fn claim_both() -> Result<Value> {
     let mut web = claim_for(None)?;
     let desktop = claim_desktop()?;

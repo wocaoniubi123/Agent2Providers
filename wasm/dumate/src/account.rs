@@ -7,13 +7,15 @@ use crate::{
 
 /// 桌面端请求头的固定值，全部取自 DuMate 1.0.99 客户端自己打印的真实请求
 /// （electron.log 的 [BceConsoleRequest][fe] headers 记录）。
-/// 设备号与 qianfan-desktop-app\qianfan_desk_xdg\data\sts\device_id.json 内容一致；
-/// 渠道号与 userData\channel_distributor 文件一致。设备号是安装级标识，与账号无关，
-/// 真机上 8 个账号共用同一个值，这里同样固定不变。
+/// 渠道号与 userData\channel_distributor 文件一致。
+/// 设备号不照抄真机值：真机上它是安装级标识、多账号共用一个，这里改为按账号 uid
+/// 派生（见 device_id），一号一值，避免多个账号在官方侧被归到同一台设备。
 pub const DESKTOP_VERSION: &str = "1.0.99";
 pub const DESKTOP_CHANNEL: &str = "1064533o";
-pub const DESKTOP_DEVICE_ID: &str =
-    "1|windows.16e1715b6f1347d5fe50023e5e747d8f59721053ce86f8858a0b728dea3de2fc";
+pub fn device_id(secret: &Value) -> Result<String> {
+    let uid = util::identifier(&secret["uid"]).ok_or_else(errors::identity)?;
+    Ok(format!("1|windows.{}", util::digest(&format!("dumate-device|{}", uid))))
+}
 
 pub fn identity(secret: &Value) -> Result<String> {
     let uid = util::identifier(&secret["uid"]).ok_or_else(errors::identity)?;
@@ -218,7 +220,7 @@ impl Snapshot {
             "Referer": format!("{}/", self.cookie.origin),
             "X-Dumate-Client-Type": "desktop",
             "dumate-version": DESKTOP_VERSION,
-            "X-Dumate-Device-Id": DESKTOP_DEVICE_ID,
+            "X-Dumate-Device-Id": device_id(&self.secret)?,
             "X-Dumate-Channel": DESKTOP_CHANNEL,
             "Cookie": self.cookie.header.clone()
         });
