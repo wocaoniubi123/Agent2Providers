@@ -5,6 +5,16 @@ use crate::{
     endpoints, errors, network, util,
 };
 
+/// 桌面端请求头的固定值，全部取自 DuMate 1.0.99 客户端自己打印的真实请求
+/// （electron.log 的 [BceConsoleRequest][fe] headers 记录）。
+/// 设备号与 qianfan-desktop-app\qianfan_desk_xdg\data\sts\device_id.json 内容一致；
+/// 渠道号与 userData\channel_distributor 文件一致。设备号是安装级标识，与账号无关，
+/// 真机上 8 个账号共用同一个值，这里同样固定不变。
+pub const DESKTOP_VERSION: &str = "1.0.99";
+pub const DESKTOP_CHANNEL: &str = "1064533o";
+pub const DESKTOP_DEVICE_ID: &str =
+    "1|windows.16e1715b6f1347d5fe50023e5e747d8f59721053ce86f8858a0b728dea3de2fc";
+
 pub fn identity(secret: &Value) -> Result<String> {
     let uid = util::identifier(&secret["uid"]).ok_or_else(errors::identity)?;
     Ok(format!("dumate-{}", util::digest(&uid)))
@@ -192,6 +202,41 @@ impl Snapshot {
             return Err(errors::identity());
         }
         Ok(())
+    }
+
+    /// 以桌面端身份发请求。请求头逐字照抄 DuMate 1.0.99 客户端自己打印的真实请求
+    /// （electron.log 里 [BceConsoleRequest][fe] headers 记录），字段与顺序完全一致：
+    /// Content-Type / X-Requested-With / Origin / Referer / X-Dumate-Client-Type /
+    /// dumate-version / X-Dumate-Device-Id / X-Dumate-Channel / Cookie / csrftoken。
+    /// 客户端不发的 User-Agent、Accept、Accept-Language，这里一条都不加。
+    pub fn web_desktop(&self, method: &str, path: &str, body: Option<&Value>) -> Result<Value> {
+        self.unchanged()?;
+        let mut headers = json!({
+            "Content-Type": "application/json",
+            "X-Requested-With": "XMLHttpRequest",
+            "Origin": self.cookie.origin.as_str(),
+            "Referer": format!("{}/", self.cookie.origin),
+            "X-Dumate-Client-Type": "desktop",
+            "dumate-version": DESKTOP_VERSION,
+            "X-Dumate-Device-Id": DESKTOP_DEVICE_ID,
+            "X-Dumate-Channel": DESKTOP_CHANNEL,
+            "Cookie": self.cookie.header.clone()
+        });
+        if let Some(csrf) = self.cookie.values.get("bce-user-info") {
+            headers["csrftoken"] = json!(csrf);
+        }
+        let empty = json!({});
+        let body = body.or_else(|| (method == "POST").then_some(&empty));
+        let response = sdk::http::open_timeout(
+            method,
+            &format!("{}{}", self.cookie.origin, path),
+            headers,
+            body,
+            20_000,
+        )?;
+        let result = network::read(response, &self.cookie.protected(&self.secret));
+        self.unchanged()?;
+        result.map(network::data)
     }
 
     pub fn web(&self, method: &str, path: &str, body: Option<&Value>) -> Result<Value> {

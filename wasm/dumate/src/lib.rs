@@ -37,7 +37,7 @@ fn metadata() -> Value {
             "placeholder": "BDUSS=…; STOKEN=…", "extra_fields": [] }],
         "account_features": { "usage": true, "credit_detail": true, "credit_expiry": true,
             "claim": true, "identifier": ["uid"], "expiry": ["expiresAt"], "long_lived": false },
-        "checkin": { "description": "每日登录积分先查询官方状态，再提交一次并回查；已发放或结果不明时不重复领取，不自动抽奖或代做任务。",
+        "checkin": { "description": "每日自动领取两个端档位：web 端先查官方状态再提交并回查，桌面端按桌面档直接提交；两端各自每日最多一次，不自动抽奖或代做任务。",
             "daily": true, "modes": ["checkin"] },
         "refusal_finishes": ["content_filter"], "refusal_markers": [],
         "default_models": models::rows() });
@@ -105,7 +105,7 @@ fn handle(method: &str, params: Value) -> Result<Value> {
         "models.list" => models::list(),
         "models.refresh" => models::refresh(),
         "usage.query" => usage::query(),
-        "checkin.claim" => checkin::claim_for(None),
+        "checkin.claim" => checkin::claim_both(),
         "claim.status" => activities::preview(),
         "claim" => activities::claim(params["claim"].as_str().unwrap_or("")),
         "conversation" => {
