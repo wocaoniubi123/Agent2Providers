@@ -240,9 +240,11 @@ fn desktop_report(outcome: &str, message: &str, status: Option<&Status>) -> Valu
     value
 }
 
-/// 桌面端档位签到。web 端与 desktop 端在官方是两份独立的账：
-/// web 端领完后 loginBonusInfo 的 hasIssued 已经为 true，桌面端仍可再领一次（已实测）。
-/// 因此这条链路不看 hasIssued，只依赖本地每日一次锁，避免把桌面端误判成已领。
+/// 桌面端档位签到。官方规则是每个账号每天最多 500：
+/// web 端先签只能拿 200，此时 loginBonusInfo 的 hasIssued 已是 true，桌面端仍可再补 300（已实测）；
+/// 桌面端先签则一次拿满 500。总额 500 封顶，不分两本账。
+/// 这条链路不拿 hasIssued 当「已领」的拦截条件，只依赖本地每日一次锁，避免把桌面端误判成已领；
+/// 本次到账金额取 totalPoints 的签前/签后差值，不靠 hasIssued 推断。
 fn run_desktop() -> Result<Value> {
     let _lock = sdk::AccountLock::acquire()?;
     let current = account::current()?;
@@ -272,23 +274,37 @@ fn run_desktop() -> Result<Value> {
             status.as_ref(),
         ));
     }
+    // 签之前取一次累计积分（totalPoints），签成功后在同一次回查里再取一次，两次做差就是本次实际到账。
+    // 这两次 Status::query 本来就在跑（签前判状态、签后回查），这里只是多读响应里已有的一个字段，没有新增请求。
+    // totalPoints 只统计签到发放、不掺活动奖励，所以差值可以直接当本次签到所得；取不到就退化成不给数字。
+    let before_points = Status::query(&current)
+        .ok()
+        .and_then(|status| status.total_points);
     let submitted = current.web_desktop("POST", endpoints::BONUS, None);
     match submitted {
         Ok(Value::Bool(true)) => {
             save_desktop(&current, &get_desktop()?, "claimed", &day)?;
-            let status = Status::query(&current).ok();
-            Ok(desktop_report(
-                "claimed",
-                "百度搭子桌面端档位签到已提交，官方确认成功",
-                status.as_ref(),
-            ))
+            let after = Status::query(&current).ok();
+            let after_points = after.as_ref().and_then(|status| status.total_points);
+            let delta = match (before_points, after_points) {
+                (Some(start), Some(end)) if end >= start => Some((end - start).round() as i64),
+                _ => None,
+            };
+            let message = match delta {
+                Some(500) => "百度搭子桌面端档位领取成功，今日 +500".to_string(),
+                Some(300) => "百度搭子桌面端档位补领成功，今日 +300".to_string(),
+                Some(0) => "百度搭子桌面端官方未发放，今日额度已领满（本次 +0）".to_string(),
+                Some(value) => format!("百度搭子桌面端领取成功，今日 +{value}"),
+                None => "百度搭子桌面端档位已提交，积分以官方明细为准".to_string(),
+            };
+            Ok(desktop_report("claimed", &message, after.as_ref()))
         }
         Ok(other) => {
             save_desktop(&current, &get_desktop()?, "done", &day)?;
             let status = Status::query(&current).ok();
             let mut value = desktop_report(
                 "done",
-                "百度搭子桌面端今日未再发放：官方返回非 true，多数是这份今天已经领过",
+                "百度搭子桌面端官方未发放，今日额度可能已领满（返回非 true）",
                 status.as_ref(),
             );
             value["reply"] = other;
@@ -302,18 +318,39 @@ fn run_desktop() -> Result<Value> {
     }
 }
 
+/// 桌面端签到入口。桌面端抛错时自动退一次 web 端拿 200 保底：
+/// 兜底成功就按兜底自己的 outcome 上报，message 写清「桌面端失败，已退到 web 端领取 200」；
+/// 兜底也失败才报 failed，message 里两条错误都带上。桌面端原始错误另存在 desktopError 字段，不吞。
 pub fn claim_desktop() -> Result<Value> {
     match run_desktop() {
         Ok(result) => Ok(result),
-        Err(error) => Ok(desktop_report("failed", &error.message, None)),
+        Err(error) => {
+            let desktop_error = error.message;
+            let fallback = claim_for(None)?;
+            let outcome = fallback["outcome"].as_str().unwrap_or("failed");
+            let web_message = fallback["message"].as_str().unwrap_or("").to_string();
+            let message = if outcome == "failed" {
+                format!("桌面端失败（{desktop_error}），web 端兜底也失败（{web_message}）")
+            } else {
+                format!("桌面端失败（{desktop_error}），已退到 web 端领取 200：{web_message}")
+            };
+            let mut value = fallback.clone();
+            value["client"] = json!("desktop");
+            value["outcome"] = json!(outcome);
+            value["message"] = json!(message);
+            value["desktopError"] = json!(desktop_error);
+            value["fallbackClient"] = json!("web");
+            Ok(value)
+        }
     }
 }
 
-/// 默认签到入口：一次把 web 端与桌面端两份都签掉。
-/// 两端在官方是独立的账，任何一端失败都不影响另一端。
+/// 双端合并签到入口：先签 web 端（200）再补桌面端（300）。
+/// 官方规则是每个账号每天最多 500：桌面端先签一次直接拿满 500，web 端那份已包含在内；
+/// 反过来 web 端先签只能拿 200，再由桌面端补 300。总额 500 封顶，不分两本账。
 /// 返回结构沿用原 report 字段，额外挂一个 desktop 子对象，便于网关逐端展示。
-/// 保留双端合并入口，日常签到不走这里（桌面端一次拿满更省一次请求）。
-/// 留着的用途：万一桌面端档位不可用，把 lib.rs 的入口改回本函数即可退到 web 端拿 200。
+/// 日常签到不走这里（桌面端一次拿满更省一次请求）；claim_desktop 自带 web 端兜底，
+/// 本函数只作为排查与手动回退用的合并入口保留。
 #[allow(dead_code)]
 pub fn claim_both() -> Result<Value> {
     let mut web = claim_for(None)?;
