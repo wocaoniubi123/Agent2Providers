@@ -16,17 +16,11 @@ const CHAT_PATH: &str = "/chat/completions";
 /// 账号自带的 OpenAI 兼容网关，密钥由登录后读取的配置给出。
 const CHAT_BASE_DEFAULT: &str = "https://autoroute.mobook.me/v1";
 const APIKEY_PATH: &str = "/organization/getApiKeyConfigDetail";
-/// 网页会话通道：账号还没分配模型密钥时用它，只要会话令牌就够。
-const SESSION_PATH: &str = "/chat/new_session";
-const CHAT_SEND_PATH: &str = "/chat/chat_service";
-const MESSAGES_PATH: &str = "/chat/message_list_by_session_id";
-const DEFAULT_AGENT_ID: i64 = 13;
 /// 设备列表：返回的每一行带 botToken（btk_ 开头），它是续期用的长期凭据。
 const BOT_LIST_PATH: &str = "/organization/getBotListV3";
 /// 用 botToken 换一个新的会话令牌（14 天）；会话过期后靠它续，不用再发短信。
 const TOKEN_EXCHANGE_PATH: &str = "/organization/queryUserTokenByBotTokenV2";
 /// 账号还没申请机器人时用它：服务端按设备号建 bot 并回 botToken。
-/// 网页会话通道要求必须带 bot_id，没有这一步的账号走不了对话。
 const BOT_APPLY_PATH: &str = "/organization/orgUserBotApprovedCreate";
 const CHECKIN_QUERY_PATH: &str = "/activity/getUserCheckinActivity";
 const CHECKIN_CLAIM_PATH: &str = "/activity/dailyCheckin";
@@ -45,10 +39,6 @@ const VERSION: &str = "1.0.0";
 const CLIENT_UA: &str = "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/144.0.7559.236 Safari/537.36";
 const CLIENT_REFERER: &str = "https://mobook.me/";
 const CLIENT_SEC_CH_UA: &str = "\"Not(A:Brand\";v=\"8\", \"Chromium\";v=\"144\"";
-/// 客户端取回复时一次拉 420 条，和它保持一致。
-const MESSAGE_LIST_LIMIT: i64 = 420;
-/// 会话作用域里的键：存这个 DSH 会话对应的墨宝会话号。
-const SESSION_STATE_KEY: &str = "session";
 const DESKTOP_APP_ID: i64 = 200;
 const ORG_ID: i64 = 1000;
 const DOMAIN_ID: i64 = 1000;
@@ -996,265 +986,14 @@ fn ensure_bot(secret: &Value, token: &str, uid: i64, app: i64) -> Option<(i64, S
     bot_of(token, uid, app)
 }
 
-/// 回复正文取「最后一条有字的分段」，收尾看那条 state=final 的空行。
-fn assistant_text(rows: &Value) -> (String, bool) {
-    let mut items: Vec<&Value> = rows
-        .as_array()
-        .map(|list| {
-            list.iter()
-                .filter(|row| row["message_type"].as_i64() == Some(2))
-                .collect()
-        })
-        .unwrap_or_default();
-    items.sort_by_key(|row| row["message_id"].as_i64().unwrap_or(0));
-    let mut text = String::new();
-    let mut finished = false;
-    for row in items {
-        if row["state"].as_str() == Some("final") {
-            finished = true;
-        }
-        let raw = row["message_content"].as_str().unwrap_or("{}");
-        if let Ok(parsed) = serde_json::from_str::<Value>(raw) {
-            let piece = parsed["text"].as_str().unwrap_or("");
-            if !piece.trim().is_empty() {
-                text = piece.to_string();
-            }
-        }
-    }
-    (text, finished)
-}
-
-/// 把拿到的整段回答写成客户端能读的响应：流式发 SSE，非流式发一条完整 JSON。
-fn emit_chat(body: &Value, model: &str, text: &str) -> Result<()> {
-    let created = sdk::now() / 1000;
-    let id = format!("chatcmpl-{}", sdk::now());
-    if body["stream"].as_bool() == Some(true) {
-        sdk::stream_head(200)?;
-        let delta = json!({
-            "id": id, "object": "chat.completion.chunk", "created": created, "model": model,
-            "choices": [{ "index": 0, "delta": { "role": "assistant", "content": text },
-                "finish_reason": Value::Null }]
-        });
-        sdk::stream_bytes(format!("data: {delta}\n\n").as_bytes())?;
-        let stop = json!({
-            "id": id, "object": "chat.completion.chunk", "created": created, "model": model,
-            "choices": [{ "index": 0, "delta": {}, "finish_reason": "stop" }]
-        });
-        sdk::stream_bytes(format!("data: {stop}\n\n").as_bytes())?;
-        sdk::stream_bytes(b"data: [DONE]\n\n")?;
-        return Ok(());
-    }
-    sdk::host(
-        "stream.head",
-        json!({ "status": 200, "headers": [["content-type", "application/json"]] }),
-    )?;
-    let payload = json!({
-        "id": id, "object": "chat.completion", "created": created, "model": model,
-        "choices": [{ "index": 0, "message": { "role": "assistant", "content": text },
-            "finish_reason": "stop" }],
-        "usage": { "prompt_tokens": 0, "completion_tokens": 0, "total_tokens": 0 }
-    });
-    sdk::stream_bytes(payload.to_string().as_bytes())?;
-    Ok(())
-}
-
-/// 把 OpenAI 的 messages 拼成一段给墨宝智能体的输入文本。
-/// 推一段增量：客户端连续帧，才看得到字一个一个冒出来。
-fn push_delta(id: &str, created: i64, model: &str, content: &str, first: bool) -> Result<()> {
-    let delta = if first {
-        json!({ "role": "assistant", "content": content })
-    } else {
-        json!({ "content": content })
-    };
-    let chunk = json!({
-        "id": id, "object": "chat.completion.chunk", "created": created, "model": model,
-        "choices": [{ "index": 0, "delta": delta, "finish_reason": Value::Null }]
-    });
-    sdk::stream_bytes(format!("data: {chunk}\n\n").as_bytes())
-}
-
-fn push_stop(id: &str, created: i64, model: &str) -> Result<()> {
-    let chunk = json!({
-        "id": id, "object": "chat.completion.chunk", "created": created, "model": model,
-        "choices": [{ "index": 0, "delta": {}, "finish_reason": "stop" }]
-    });
-    sdk::stream_bytes(format!("data: {chunk}\n\n").as_bytes())
-}
-
-fn prompt_of(messages: &Value) -> String {
-    let mut parts: Vec<String> = Vec::new();
-    for message in messages.as_array().cloned().unwrap_or_default() {
-        let role = message["role"].as_str().unwrap_or("user");
-        let content = &message["content"];
-        let text = if let Some(raw) = content.as_str() {
-            raw.to_string()
-        } else if let Some(blocks) = content.as_array() {
-            blocks
-                .iter()
-                .filter_map(|block| block["text"].as_str())
-                .collect::<Vec<_>>()
-                .join("\n")
-        } else {
-            String::new()
-        };
-        if text.trim().is_empty() {
-            continue;
-        }
-        let label = match role {
-            "system" => "系统",
-            "assistant" => "助手",
-            _ => "用户",
-        };
-        parts.push(format!("{label}：{text}"));
-    }
-    parts.join("\n\n")
-}
-
-/// 客户端 UI 的对话通道：`/chat/chat_service` 发消息，轮询 `message_list` 取回复。
-///
-/// 一个 DSH 会话对应一个墨宝会话：会话号存在会话作用域里，同一个对话下次接着用，
-/// 服务端那边的上下文也就跟着命中。只有这台设备还没有机器人时，才退回兼容网关。
-fn web_session_chat(params: &Value, secret: &Value) -> Result<()> {
-    let token = session_token(secret)?;
-    let (app, user, _domain, _org) = token_ids(&token);
-    if user <= 0 {
-        return Err(Error::http(401, "令牌里没有用户标识，请重新登录"));
-    }
-    let body = &params["body"];
-    let model = body["model"].as_str().unwrap_or("").trim().to_string();
-    if model.is_empty() {
-        return Err(Error::http(400, "请求里没有 model"));
-    }
-    // 客户端发消息时 text 只有当前这一句，历史在服务端会话里。
-    let prompt = prompt_of(&body["messages"]);
-    if prompt.trim().is_empty() {
-        return Err(Error::http(400, "messages 里没有可发送的文本"));
-    }
-    let (bot_id, bot_token, bot_status) =
-        ensure_bot(secret, &token, user, app).unwrap_or((0, String::new(), String::new()));
-    // 机器人没就绪（pending）的号，会话通道一定只回提问不回内容。
-    // 这一步不花时间——状态就在刚才那次设备列表里，直接判掉，别让用户干等。
-    if bot_id <= 0 || bot_status != "ready" {
-        return Err(
-            Error::http(502, "这台设备的机器人还没就绪").with_code("session_unavailable"),
-        );
-    }
-    // 会话复用。宿主按 DSH 会话隔离这个作用域，所以不同对话互不干扰；
-    // 键先哈希成定长串——宿主对键有 256 字符上限，超了会被判成无效并退回共用键。
-    let raw_session = params["session"].as_str().unwrap_or("").trim().to_string();
-    let scope = if raw_session.is_empty() {
-        "default".to_string()
-    } else {
-        format!(
-            "s{}",
-            &format!("{:x}", Sha256::digest(raw_session.as_bytes()))[..31]
-        )
-    };
-    let cached = sdk::state::conversation_get(&scope, SESSION_STATE_KEY, 1);
-    let (known, revision) = match cached {
-        Ok(snapshot) => (
-            snapshot.value["id"].as_i64().filter(|id| *id > 0),
-            snapshot.revision,
-        ),
-        Err(_) => (None, 0),
-    };
-    let session_id = match known {
-        Some(id) => id,
-        None => {
-            let create = json!({ "agent_id": DEFAULT_AGENT_ID, "model": model, "bot_id": bot_id });
-            let created = gateway_signed(&token, SESSION_PATH, &create, user, app)?;
-            if gateway_code(&created) != 0 {
-                return Err(
-                    Error::http(502, gateway_message(&created, "墨宝没有创建出会话"))
-                        .with_code("upstream_error"),
-                );
-            }
-            let id = created["data"]["session_id"].as_i64().unwrap_or(0);
-            if id <= 0 {
-                return Err(Error::http(502, "墨宝没有创建出会话").with_code("upstream_error"));
-            }
-            let _ = sdk::state::conversation_compare_exchange(
-                &scope,
-                SESSION_STATE_KEY,
-                1,
-                revision,
-                json!({ "id": id }),
-                0,
-            );
-            id
-        }
-    };
-    let mut send = json!({
-        "session_id": session_id,
-        "options": { "thinking": 0, "networking": 1 },
-        "message": { "text": prompt, "human_input_text": prompt, "files": [],
-            "review_revision_scope": [], "corpus": [] },
-        "attachments": [], "model": model, "agent_id": DEFAULT_AGENT_ID,
-        "agent_clone_code": "", "agent_code": "AI_CLAW"
-    });
-    if bot_id > 0 {
-        send["bot_id"] = json!(bot_id);
-        if !bot_token.is_empty() {
-            send["bot_token"] = json!(bot_token);
-        }
-    }
-    gateway_signed(&token, CHAT_SEND_PATH, &send, user, app)?;
-    let streaming = body["stream"].as_bool() == Some(true);
-    let created_at = sdk::now() / 1000;
-    let chunk_id = format!("chatcmpl-{}", sdk::now());
-    // 流式：先把响应头出去，之后每发现正文变长就推一段，和客户端边收边显示一个节奏。
-    if streaming {
-        sdk::stream_head(200)?;
-    }
-    let started = sdk::now();
-    let mut emitted = 0usize;
-    let answer = loop {
-        if sdk::now().saturating_sub(started) > 180_000 {
-            return Err(Error::http(504, "墨宝这次回答超时，请重试").with_code("upstream_error"));
-        }
-        sdk::sleep(700)?;
-        let query = json!({ "session_id": session_id, "last_message_id": 0,
-            "limit": MESSAGE_LIST_LIMIT, "agent_id": DEFAULT_AGENT_ID, "bot_id": bot_id });
-        let listed = gateway_signed(&token, MESSAGES_PATH, &query, user, app)?;
-        let (text, finished) = assistant_text(&listed["data"]);
-        if streaming && !text.is_empty() {
-            let total = text.chars().count();
-            if total > emitted {
-                let delta: String = text.chars().skip(emitted).collect();
-                let first = emitted == 0;
-                emitted = total;
-                push_delta(&chunk_id, created_at, &model, &delta, first)?;
-            }
-        }
-        // final 行先到、正文还没落库时等一小会儿，避免把空回答当成结果。
-        if finished && (!text.trim().is_empty() || sdk::now().saturating_sub(started) > 30_000) {
-            break text;
-        }
-    };
-    if streaming {
-        push_stop(&chunk_id, created_at, &model)?;
-        sdk::stream_bytes(b"data: [DONE]\n\n")?;
-        return Ok(());
-    }
-    emit_chat(body, &model, &answer)
-}
-
 fn forward(params: &Value) -> Result<()> {
     let record = sdk::account()?;
     let secret = &record["secret"];
-    // 客户端 UI 的对话就是 POST /chat/chat_service + 轮询 message_list。
-    // 插件按同一套走：同一个接口、同一套请求头、同一个签名，不另开一条路。
-    // 只有这台设备的机器人还没就绪时，才退回 OpenAI 兼容网关。
-    match web_session_chat(params, secret) {
-        Ok(()) => Ok(()),
-        Err(error) if error.code.as_deref() == Some("session_unavailable") => {
-            forward_gateway(params, secret)
-        }
-        Err(error) => Err(error),
-    }
+    forward_gateway(params, secret)
 }
 
-/// OpenAI 兼容网关：有模型密钥时用，字节透传，真流式。
+/// OpenAI 兼容网关：账号的 dcg- 密钥 + `autoroute.mobook.me/v1/chat/completions`，
+/// 这是墨宝给外部程序用的正规接口，字节透传、真流式。
 fn forward_gateway(params: &Value, secret: &Value) -> Result<()> {
     let (key, base) = ensure_chat(secret)?;
     let url = format!("{base}{CHAT_PATH}");

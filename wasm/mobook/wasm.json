@@ -14,7 +14,6 @@
     "login.sms.v1",
     "settings.v1",
     "settings.schema.v1",
-    "state.v1",
     "errors.v1"
   ],
   "origins": [
