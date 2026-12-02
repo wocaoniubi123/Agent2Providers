@@ -20,7 +20,6 @@ const APIKEY_PATH: &str = "/organization/getApiKeyConfigDetail";
 const SESSION_PATH: &str = "/chat/new_session";
 const CHAT_SEND_PATH: &str = "/chat/chat_service";
 const MESSAGES_PATH: &str = "/chat/message_list_by_session_id";
-const SESSION_DELETE_PATH: &str = "/chat/delete";
 const DEFAULT_AGENT_ID: i64 = 13;
 /// 设备列表：返回的每一行带 botToken（btk_ 开头），它是续期用的长期凭据。
 const BOT_LIST_PATH: &str = "/organization/getBotListV3";
@@ -38,6 +37,20 @@ const BASE_FIELDS: &[&str] = &["baseUrl", "base_url"];
 const APP_KEY: &str = "2A1C74D315CB4A01BF3DA8983695AFE2";
 const APP_SECRET: &str = "34E9023008EA445AAE6CC075CC954F46";
 const VERSION: &str = "1.0.0";
+/// 客户端指纹：UA 取自客户端联网时的实际请求头。
+///
+/// 真机 UA 里还带「书灵墨宝/0.5.7」，那是浏览器把字符串按 UTF-8 字节塞进 header 的结果。
+/// 宿主用 `HeaderValue::from_str` 构造请求头，只接受可见 ASCII，汉字会让整条请求发不出去，
+/// 所以这里保留 ASCII 部分，其余逐字照抄。
+const CLIENT_UA: &str = "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/144.0.7559.236 Safari/537.36";
+const CLIENT_REFERER: &str = "https://mobook.me/";
+const CLIENT_SEC_CH_UA: &str = "\"Not(A:Brand\";v=\"8\", \"Chromium\";v=\"144\"";
+/// 客户端取回复时一次拉 420 条，和它保持一致。
+const MESSAGE_LIST_LIMIT: i64 = 420;
+/// 会话作用域里的键：存这个 DSH 会话对应的墨宝会话号。
+const SESSION_STATE_KEY: &str = "session";
+/// 轮询这么多次还没见到回复，就判定这台设备走不动会话通道（机器人未就绪）。
+const SESSION_PROBE_ATTEMPTS: usize = 10;
 const DESKTOP_APP_ID: i64 = 200;
 const ORG_ID: i64 = 1000;
 const DOMAIN_ID: i64 = 1000;
@@ -92,7 +105,19 @@ fn device_token(phone: &str) -> String {
 /// 只读的网页接口：模型目录这类 GET 接口不验签，带令牌就够。
 fn gateway_get(token: &str, path: &str, query: &str) -> Result<Value> {
     let url = format!("{DEFAULT_BASE}{path}?{query}");
-    let headers = json!({ "accept": "application/json", "authorization": token });
+    let headers = json!({
+        "accept": "application/json, text/plain, */*",
+        "authorization": token,
+        "session_id": token,
+        "platform": "web",
+        "source_system": "dcg-agent-web",
+        "locale": "zh-CN",
+        "user-agent": CLIENT_UA,
+        "referer": CLIENT_REFERER,
+        "sec-ch-ua": CLIENT_SEC_CH_UA,
+        "sec-ch-ua-mobile": "?0",
+        "sec-ch-ua-platform": "\"Windows\""
+    });
     let response = http::open_timeout("GET", &url, headers, None, 20_000)?;
     let status = response.status;
     let bytes = response.bytes(2 * 1024 * 1024)?;
@@ -143,20 +168,26 @@ fn gateway_signed(
     let url = format!("{DEFAULT_BASE}{path}?{query}");
     let mut headers = json!({
         "content-type": "application/json",
-        "accept": "application/json",
+        "accept": "application/json, text/plain, */*",
         "appkey": APP_KEY,
         "sign": signature,
         "timestamp": timestamp.to_string(),
         "version": VERSION,
         "locale": "zh-CN",
-        "platform": "desktop",
-        "source_system": "dcg-agent-desktop",
+        "platform": "web",
+        "source_system": "dcg-agent-web",
         "app_version": VERSION,
         "user_id": user_id.to_string(),
-        "org_id": ORG_ID.to_string()
+        "org_id": ORG_ID.to_string(),
+        "user-agent": CLIENT_UA,
+        "referer": CLIENT_REFERER,
+        "sec-ch-ua": CLIENT_SEC_CH_UA,
+        "sec-ch-ua-mobile": "?0",
+        "sec-ch-ua-platform": "\"Windows\""
     });
     if !token.is_empty() {
         headers["authorization"] = json!(token);
+        headers["session_id"] = json!(token);
     }
     let response = http::open_timeout("POST", &url, headers, Some(&body), 20_000)?;
     let status = response.status;
@@ -212,8 +243,17 @@ fn gateway_post(token: &str, path: &str, query: &str, body: &Value) -> Result<Va
     let url = format!("{DEFAULT_BASE}{path}?{query}");
     let headers = json!({
         "authorization": token,
+        "session_id": token,
         "content-type": "application/json",
-        "accept": "application/json"
+        "accept": "application/json, text/plain, */*",
+        "platform": "web",
+        "source_system": "dcg-agent-web",
+        "locale": "zh-CN",
+        "user-agent": CLIENT_UA,
+        "referer": CLIENT_REFERER,
+        "sec-ch-ua": CLIENT_SEC_CH_UA,
+        "sec-ch-ua-mobile": "?0",
+        "sec-ch-ua-platform": "\"Windows\""
     });
     let response = http::open_timeout("POST", &url, headers, Some(body), 20_000)?;
     let status = response.status;
@@ -1019,6 +1059,28 @@ fn emit_chat(body: &Value, model: &str, text: &str) -> Result<()> {
 }
 
 /// 把 OpenAI 的 messages 拼成一段给墨宝智能体的输入文本。
+/// 推一段增量：客户端连续帧，才看得到字一个一个冒出来。
+fn push_delta(id: &str, created: i64, model: &str, content: &str, first: bool) -> Result<()> {
+    let delta = if first {
+        json!({ "role": "assistant", "content": content })
+    } else {
+        json!({ "content": content })
+    };
+    let chunk = json!({
+        "id": id, "object": "chat.completion.chunk", "created": created, "model": model,
+        "choices": [{ "index": 0, "delta": delta, "finish_reason": Value::Null }]
+    });
+    sdk::stream_bytes(format!("data: {chunk}\n\n").as_bytes())
+}
+
+fn push_stop(id: &str, created: i64, model: &str) -> Result<()> {
+    let chunk = json!({
+        "id": id, "object": "chat.completion.chunk", "created": created, "model": model,
+        "choices": [{ "index": 0, "delta": {}, "finish_reason": "stop" }]
+    });
+    sdk::stream_bytes(format!("data: {chunk}\n\n").as_bytes())
+}
+
 fn prompt_of(messages: &Value) -> String {
     let mut parts: Vec<String> = Vec::new();
     for message in messages.as_array().cloned().unwrap_or_default() {
@@ -1048,8 +1110,10 @@ fn prompt_of(messages: &Value) -> String {
     parts.join("\n\n")
 }
 
-/// 账号没有模型密钥时的对话通道：建会话 → 发消息 → 轮询回复 → 删会话。
-/// 全程只用会话令牌签名，不需要 dcg- 密钥。
+/// 客户端 UI 的对话通道：`/chat/chat_service` 发消息，轮询 `message_list` 取回复。
+///
+/// 一个 DSH 会话对应一个墨宝会话：会话号存在会话作用域里，同一个对话下次接着用，
+/// 服务端那边的上下文也就跟着命中。只有这台设备还没有机器人时，才退回兼容网关。
 fn web_session_chat(params: &Value, secret: &Value) -> Result<()> {
     let token = session_token(secret)?;
     let (app, user, _domain, _org) = token_ids(&token);
@@ -1067,21 +1131,56 @@ fn web_session_chat(params: &Value, secret: &Value) -> Result<()> {
         return Err(Error::http(400, "messages 里没有可发送的文本"));
     }
     let (bot_id, bot_token) = ensure_bot(secret, &token, user, app).unwrap_or((0, String::new()));
-    let mut create = json!({ "agent_id": DEFAULT_AGENT_ID, "model": model });
-    if bot_id > 0 {
-        create["bot_id"] = json!(bot_id);
-    }
-    let created = gateway_signed(&token, SESSION_PATH, &create, user, app)?;
-    if gateway_code(&created) != 0 {
+    if bot_id <= 0 {
         return Err(
-            Error::http(502, gateway_message(&created, "墨宝没有创建出会话"))
-                .with_code("upstream_error"),
+            Error::http(502, "这台设备还没有机器人").with_code("session_unavailable"),
         );
     }
-    let session_id = created["data"]["session_id"].as_i64().unwrap_or(0);
-    if session_id <= 0 {
-        return Err(Error::http(502, "墨宝没有创建出会话").with_code("upstream_error"));
-    }
+    // 会话复用。宿主按 DSH 会话隔离这个作用域，所以不同对话互不干扰；
+    // 键先哈希成定长串——宿主对键有 256 字符上限，超了会被判成无效并退回共用键。
+    let raw_session = params["session"].as_str().unwrap_or("").trim().to_string();
+    let scope = if raw_session.is_empty() {
+        "default".to_string()
+    } else {
+        format!(
+            "s{}",
+            &format!("{:x}", Sha256::digest(raw_session.as_bytes()))[..31]
+        )
+    };
+    let cached = sdk::state::conversation_get(&scope, SESSION_STATE_KEY, 1);
+    let (known, revision) = match cached {
+        Ok(snapshot) => (
+            snapshot.value["id"].as_i64().filter(|id| *id > 0),
+            snapshot.revision,
+        ),
+        Err(_) => (None, 0),
+    };
+    let session_id = match known {
+        Some(id) => id,
+        None => {
+            let create = json!({ "agent_id": DEFAULT_AGENT_ID, "model": model, "bot_id": bot_id });
+            let created = gateway_signed(&token, SESSION_PATH, &create, user, app)?;
+            if gateway_code(&created) != 0 {
+                return Err(
+                    Error::http(502, gateway_message(&created, "墨宝没有创建出会话"))
+                        .with_code("upstream_error"),
+                );
+            }
+            let id = created["data"]["session_id"].as_i64().unwrap_or(0);
+            if id <= 0 {
+                return Err(Error::http(502, "墨宝没有创建出会话").with_code("upstream_error"));
+            }
+            let _ = sdk::state::conversation_compare_exchange(
+                &scope,
+                SESSION_STATE_KEY,
+                1,
+                revision,
+                json!({ "id": id }),
+                0,
+            );
+            id
+        }
+    };
     let mut send = json!({
         "session_id": session_id,
         "options": { "thinking": 0, "networking": 1 },
@@ -1097,52 +1196,73 @@ fn web_session_chat(params: &Value, secret: &Value) -> Result<()> {
         }
     }
     gateway_signed(&token, CHAT_SEND_PATH, &send, user, app)?;
+    let streaming = body["stream"].as_bool() == Some(true);
+    let created_at = sdk::now() / 1000;
+    let chunk_id = format!("chatcmpl-{}", sdk::now());
+    // 流式：先把响应头出去，之后每发现正文变长就推一段，和客户端边收边显示一个节奏。
+    if streaming {
+        sdk::stream_head(200)?;
+    }
     let started = sdk::now();
+    let mut emitted = 0usize;
+    let mut probes = 0usize;
     let answer = loop {
         if sdk::now().saturating_sub(started) > 180_000 {
-            let _ = gateway_signed(
-                &token,
-                SESSION_DELETE_PATH,
-                &json!({ "session_id": session_id }),
-                user,
-                app,
-            );
             return Err(Error::http(504, "墨宝这次回答超时，请重试").with_code("upstream_error"));
         }
         sdk::sleep(700)?;
-        let mut query = json!({ "session_id": session_id, "last_message_id": 0,
-            "limit": 20, "agent_id": DEFAULT_AGENT_ID });
-        if bot_id > 0 {
-            query["bot_id"] = json!(bot_id);
-        }
+        let query = json!({ "session_id": session_id, "last_message_id": 0,
+            "limit": MESSAGE_LIST_LIMIT, "agent_id": DEFAULT_AGENT_ID, "bot_id": bot_id });
         let listed = gateway_signed(&token, MESSAGES_PATH, &query, user, app)?;
         let (text, finished) = assistant_text(&listed["data"]);
+        if streaming && !text.is_empty() {
+            let total = text.chars().count();
+            if total > emitted {
+                let delta: String = text.chars().skip(emitted).collect();
+                let first = emitted == 0;
+                emitted = total;
+                push_delta(&chunk_id, created_at, &model, &delta, first)?;
+            }
+        }
+        // 只有提问、一直没有回复：这台设备的机器人还没就绪，别耗到 180 秒。
+        probes += 1;
+        if probes >= SESSION_PROBE_ATTEMPTS && text.trim().is_empty() && !finished {
+            return Err(
+                Error::http(502, "这台设备的机器人还没就绪，改走兼容网关")
+                    .with_code("session_unavailable"),
+            );
+        }
         // final 行先到、正文还没落库时等一小会儿，避免把空回答当成结果。
         if finished && (!text.trim().is_empty() || sdk::now().saturating_sub(started) > 30_000) {
             break text;
         }
     };
-    let _ = gateway_signed(
-        &token,
-        SESSION_DELETE_PATH,
-        &json!({ "session_id": session_id }),
-        user,
-        app,
-    );
+    if streaming {
+        push_stop(&chunk_id, created_at, &model)?;
+        sdk::stream_bytes(b"data: [DONE]\n\n")?;
+        return Ok(());
+    }
     emit_chat(body, &model, &answer)
 }
 
 fn forward(params: &Value) -> Result<()> {
     let record = sdk::account()?;
     let secret = &record["secret"];
-    let (key, base) = match ensure_chat(secret) {
-        Ok(pair) => pair,
-        // 这个账号还没拿到模型密钥：退回网页会话通道，它只要会话令牌。
-        Err(error) if error.code.as_deref() == Some("apikey_missing") => {
-            return web_session_chat(params, secret);
+    // 客户端 UI 的对话就是 POST /chat/chat_service + 轮询 message_list。
+    // 插件按同一套走：同一个接口、同一套请求头、同一个签名，不另开一条路。
+    // 只有这台设备的机器人还没就绪时，才退回 OpenAI 兼容网关。
+    match web_session_chat(params, secret) {
+        Ok(()) => Ok(()),
+        Err(error) if error.code.as_deref() == Some("session_unavailable") => {
+            forward_gateway(params, secret)
         }
-        Err(error) => return Err(error),
-    };
+        Err(error) => Err(error),
+    }
+}
+
+/// OpenAI 兼容网关：有模型密钥时用，字节透传，真流式。
+fn forward_gateway(params: &Value, secret: &Value) -> Result<()> {
+    let (key, base) = ensure_chat(secret)?;
     let url = format!("{base}{CHAT_PATH}");
     let body = &params["body"];
     if body.is_null() {
@@ -1169,7 +1289,12 @@ fn forward(params: &Value) -> Result<()> {
     let headers = json!({
         "content-type": "application/json",
         "accept": "text/event-stream",
-        "authorization": format!("Bearer {key}")
+        "authorization": format!("Bearer {key}"),
+        "user-agent": CLIENT_UA,
+        "referer": CLIENT_REFERER,
+        "sec-ch-ua": CLIENT_SEC_CH_UA,
+        "sec-ch-ua-mobile": "?0",
+        "sec-ch-ua-platform": "\"Windows\""
     });
     let mut response = http::open("POST", &url, headers, Some(&payload))?;
     if !(200..300).contains(&response.status) {
