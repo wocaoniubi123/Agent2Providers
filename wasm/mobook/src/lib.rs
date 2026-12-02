@@ -494,7 +494,7 @@ fn refresh_session() -> Result<String> {
     if bot.is_empty() {
         // 列表里有就拿来用；没有就替它申请一台（服务端按设备号建档并回 btk_ 凭据）。
         match ensure_bot(&secret, &current, uid, DESKTOP_APP_ID) {
-            Some((_bot_id, found, _status)) if !found.is_empty() => {
+            Some((_bot_id, found)) if !found.is_empty() => {
                 bot = found;
                 updated["botToken"] = json!(bot);
             }
@@ -913,16 +913,14 @@ fn auth_methods(locale: &str) -> Value {
     })
 }
 
-/// 账号在设备列表里的第一台客户端：`(id, 凭据, 状态)`。
-/// 状态 `ready` 才走得动网页会话；`pending` 的号发得出消息但服务端不产回复。
-fn bot_of(token: &str, uid: i64, app: i64) -> Option<(i64, String, String)> {
+/// 账号在设备列表里的第一台客户端；建会话和发消息都要带它的 id 与凭据。
+fn bot_of(token: &str, uid: i64, app: i64) -> Option<(i64, String)> {
     let listed = gateway_signed(token, BOT_LIST_PATH, &json!({ "userId": uid }), uid, app).ok()?;
     let rows = listed["data"].as_array().or_else(|| listed.as_array())?;
     let row = rows.iter().find(|row| row["id"].as_i64().unwrap_or(0) > 0)?;
     let id = row["id"].as_i64()?;
     let bot_token = row["token"].as_str().unwrap_or("").trim().to_string();
-    let status = row["botStatus"].as_str().unwrap_or("").trim().to_string();
-    Some((id, bot_token, status))
+    Some((id, bot_token))
 }
 
 /// 替账号申请一台机器人：服务端按 deviceId 建档并回 btk_ 凭据。
@@ -948,7 +946,7 @@ fn apply_bot(secret: &Value, token: &str, uid: i64, app: i64) -> bool {
 }
 
 /// 拿这台设备的机器人；列表里没有就先去申请，再查一次。
-fn ensure_bot(secret: &Value, token: &str, uid: i64, app: i64) -> Option<(i64, String, String)> {
+fn ensure_bot(secret: &Value, token: &str, uid: i64, app: i64) -> Option<(i64, String)> {
     if let Some(bot) = bot_of(token, uid, app) {
         return Some(bot);
     }
@@ -1068,16 +1066,7 @@ fn web_session_chat(params: &Value, secret: &Value) -> Result<()> {
     if prompt.trim().is_empty() {
         return Err(Error::http(400, "messages 里没有可发送的文本"));
     }
-    let (bot_id, bot_token, bot_status) =
-        ensure_bot(secret, &token, user, app).unwrap_or((0, String::new(), String::new()));
-    if bot_id <= 0 || bot_status != "ready" {
-        // 没有机器人、或机器人还没审核通过，服务端都产不出回复（422 / 只有自己的消息）。
-        // 这种账号退回兼容网关，别在这儿空转到超时。
-        return Err(
-            Error::http(502, "这台设备的机器人还没就绪，改走兼容网关")
-                .with_code("session_unavailable"),
-        );
-    }
+    let (bot_id, bot_token) = ensure_bot(secret, &token, user, app).unwrap_or((0, String::new()));
     let mut create = json!({ "agent_id": DEFAULT_AGENT_ID, "model": model });
     if bot_id > 0 {
         create["bot_id"] = json!(bot_id);
@@ -1408,7 +1397,7 @@ fn sms_verify(params: &Value) -> Result<Value> {
     let seed = json!({ "deviceToken": device, "deviceName": device_name,
         "name": format!("墨宝 {}", tail(&phone)) });
     let bot_token = ensure_bot(&seed, &token, uid, DESKTOP_APP_ID)
-        .map(|(_id, found, _status)| found)
+        .map(|(_id, found)| found)
         .unwrap_or_default();
     let secret = json!({
         "apiKey": token,
