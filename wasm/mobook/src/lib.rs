@@ -49,8 +49,6 @@ const CLIENT_SEC_CH_UA: &str = "\"Not(A:Brand\";v=\"8\", \"Chromium\";v=\"144\""
 const MESSAGE_LIST_LIMIT: i64 = 420;
 /// 会话作用域里的键：存这个 DSH 会话对应的墨宝会话号。
 const SESSION_STATE_KEY: &str = "session";
-/// 轮询这么多次还没见到回复，就判定这台设备走不动会话通道（机器人未就绪）。
-const SESSION_PROBE_ATTEMPTS: usize = 10;
 const DESKTOP_APP_ID: i64 = 200;
 const ORG_ID: i64 = 1000;
 const DOMAIN_ID: i64 = 1000;
@@ -534,7 +532,7 @@ fn refresh_session() -> Result<String> {
     if bot.is_empty() {
         // 列表里有就拿来用；没有就替它申请一台（服务端按设备号建档并回 btk_ 凭据）。
         match ensure_bot(&secret, &current, uid, DESKTOP_APP_ID) {
-            Some((_bot_id, found)) if !found.is_empty() => {
+            Some((_bot_id, found, _status)) if !found.is_empty() => {
                 bot = found;
                 updated["botToken"] = json!(bot);
             }
@@ -953,14 +951,16 @@ fn auth_methods(locale: &str) -> Value {
     })
 }
 
-/// 账号在设备列表里的第一台客户端；建会话和发消息都要带它的 id 与凭据。
-fn bot_of(token: &str, uid: i64, app: i64) -> Option<(i64, String)> {
+/// 账号在设备列表里的第一台客户端：`(id, 凭据, 状态)`。
+/// 只有 `ready` 才走得动会话通道；`pending` 的号发得出消息但服务端不产回复。
+fn bot_of(token: &str, uid: i64, app: i64) -> Option<(i64, String, String)> {
     let listed = gateway_signed(token, BOT_LIST_PATH, &json!({ "userId": uid }), uid, app).ok()?;
     let rows = listed["data"].as_array().or_else(|| listed.as_array())?;
     let row = rows.iter().find(|row| row["id"].as_i64().unwrap_or(0) > 0)?;
     let id = row["id"].as_i64()?;
     let bot_token = row["token"].as_str().unwrap_or("").trim().to_string();
-    Some((id, bot_token))
+    let status = row["botStatus"].as_str().unwrap_or("").trim().to_string();
+    Some((id, bot_token, status))
 }
 
 /// 替账号申请一台机器人：服务端按 deviceId 建档并回 btk_ 凭据。
@@ -986,7 +986,7 @@ fn apply_bot(secret: &Value, token: &str, uid: i64, app: i64) -> bool {
 }
 
 /// 拿这台设备的机器人；列表里没有就先去申请，再查一次。
-fn ensure_bot(secret: &Value, token: &str, uid: i64, app: i64) -> Option<(i64, String)> {
+fn ensure_bot(secret: &Value, token: &str, uid: i64, app: i64) -> Option<(i64, String, String)> {
     if let Some(bot) = bot_of(token, uid, app) {
         return Some(bot);
     }
@@ -1130,10 +1130,13 @@ fn web_session_chat(params: &Value, secret: &Value) -> Result<()> {
     if prompt.trim().is_empty() {
         return Err(Error::http(400, "messages 里没有可发送的文本"));
     }
-    let (bot_id, bot_token) = ensure_bot(secret, &token, user, app).unwrap_or((0, String::new()));
-    if bot_id <= 0 {
+    let (bot_id, bot_token, bot_status) =
+        ensure_bot(secret, &token, user, app).unwrap_or((0, String::new(), String::new()));
+    // 机器人没就绪（pending）的号，会话通道一定只回提问不回内容。
+    // 这一步不花时间——状态就在刚才那次设备列表里，直接判掉，别让用户干等。
+    if bot_id <= 0 || bot_status != "ready" {
         return Err(
-            Error::http(502, "这台设备还没有机器人").with_code("session_unavailable"),
+            Error::http(502, "这台设备的机器人还没就绪").with_code("session_unavailable"),
         );
     }
     // 会话复用。宿主按 DSH 会话隔离这个作用域，所以不同对话互不干扰；
@@ -1205,7 +1208,6 @@ fn web_session_chat(params: &Value, secret: &Value) -> Result<()> {
     }
     let started = sdk::now();
     let mut emitted = 0usize;
-    let mut probes = 0usize;
     let answer = loop {
         if sdk::now().saturating_sub(started) > 180_000 {
             return Err(Error::http(504, "墨宝这次回答超时，请重试").with_code("upstream_error"));
@@ -1223,14 +1225,6 @@ fn web_session_chat(params: &Value, secret: &Value) -> Result<()> {
                 emitted = total;
                 push_delta(&chunk_id, created_at, &model, &delta, first)?;
             }
-        }
-        // 只有提问、一直没有回复：这台设备的机器人还没就绪，别耗到 180 秒。
-        probes += 1;
-        if probes >= SESSION_PROBE_ATTEMPTS && text.trim().is_empty() && !finished {
-            return Err(
-                Error::http(502, "这台设备的机器人还没就绪，改走兼容网关")
-                    .with_code("session_unavailable"),
-            );
         }
         // final 行先到、正文还没落库时等一小会儿，避免把空回答当成结果。
         if finished && (!text.trim().is_empty() || sdk::now().saturating_sub(started) > 30_000) {
@@ -1522,7 +1516,7 @@ fn sms_verify(params: &Value) -> Result<Value> {
     let seed = json!({ "deviceToken": device, "deviceName": device_name,
         "name": format!("墨宝 {}", tail(&phone)) });
     let bot_token = ensure_bot(&seed, &token, uid, DESKTOP_APP_ID)
-        .map(|(_id, found)| found)
+        .map(|(_id, found, _status)| found)
         .unwrap_or_default();
     let secret = json!({
         "apiKey": token,
