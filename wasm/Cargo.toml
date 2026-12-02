@@ -21,6 +21,7 @@ members = [
     "modelscope-intl",
     "monkeycode",
     "monkeycode-intl",
+    "mobook",
     "lobsterai",
     "qoder",
     "qoder-intl",
