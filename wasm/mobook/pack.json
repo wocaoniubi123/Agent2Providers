@@ -2,7 +2,7 @@
   "id": "agent2api-wasm-mobook",
   "name": "墨宝",
   "description": "把墨宝（mobook）网关的模型对话反向代理成 OpenAI 兼容接口，支持流式透传、模型目录查询与自定义网关地址。",
-  "version": "0.1.38",
+  "version": "0.1.39",
   "protocol": 1,
   "providers": [
     { "id": "mobook-claw", "label": "墨宝", "order": 200, "default_enabled": true }

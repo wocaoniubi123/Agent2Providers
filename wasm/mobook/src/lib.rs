@@ -994,7 +994,7 @@ fn auth_methods(locale: &str) -> Value {
                 "label": labels[0],
                 "prompts": [
                     { "key": "credentialJson", "type": "text", "label": "访问令牌 / 凭证文件内容", "secret": true },
-                    { "key": "baseUrl", "type": "text", "label": "网关地址（留空用官方）", "secret": false }
+                    { "key": "baseUrl", "type": "text", "label": "网关地址（留空用官方）", "secret": false, "optional": true }
                 ],
                 "instructions": labels[1]
             }
