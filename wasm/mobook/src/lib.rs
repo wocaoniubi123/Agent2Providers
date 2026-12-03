@@ -24,7 +24,7 @@ const TOKEN_EXCHANGE_PATH: &str = "/organization/queryUserTokenByBotTokenV2";
 const BOT_APPLY_PATH: &str = "/organization/orgUserBotApprovedCreate";
 const CHECKIN_QUERY_PATH: &str = "/activity/getUserCheckinActivity";
 const CHECKIN_CLAIM_PATH: &str = "/activity/dailyCheckin";
-const KEY_FIELDS: &[&str] = &["apiKey", "accessToken", "token", "key"];
+const KEY_FIELDS: &[&str] = &["credentialJson", "apiKey", "accessToken", "token", "key"];
 const BASE_FIELDS: &[&str] = &["baseUrl", "base_url"];
 
 /// 网页端调接口固定带的身份与签名材料，取自墨宝网页自己的请求。
@@ -863,30 +863,89 @@ fn metadata() -> Value {
     sdk::error_rules::attach(meta, Vec::new(), Vec::new())
 }
 
+/// 从导入内容里挖出设备凭据：客户端自己的 `mobook.json` 把它放在 `account.botToken`。
+fn bot_token_of(value: &Value) -> String {
+    for path in [&value["botToken"], &value["bot_token"], &value["account"]["botToken"], &value["account"]["bot_token"]] {
+        if let Some(raw) = path.as_str() {
+            let raw = raw.trim();
+            if raw.starts_with("btk_") {
+                return raw.to_string();
+            }
+        }
+    }
+    String::new()
+}
+
+/// 从导入内容里挖出 userId：客户端的 `mobook.json` 放在 `account.userId`。
+fn user_id_of(value: &Value) -> i64 {
+    for path in [&value["userId"], &value["uid"], &value["account"]["userId"], &value["account"]["uid"]] {
+        if let Some(id) = path.as_i64().filter(|id| *id > 0) {
+            return id;
+        }
+        if let Some(id) = path.as_str().and_then(|text| text.trim().parse::<i64>().ok()).filter(|id| *id > 0) {
+            return id;
+        }
+    }
+    0
+}
+
+/// 用设备凭据换一枚会话令牌，返回 `(令牌, 到期时刻毫秒)`。
+fn exchange_bot_token(bot: &str, uid: i64) -> Result<(String, Option<i64>)> {
+    let response = gateway_signed(
+        "",
+        TOKEN_EXCHANGE_PATH,
+        &json!({ "botToken": bot }),
+        uid,
+        DESKTOP_APP_ID,
+    )?;
+    if gateway_code(&response) != 0 {
+        return Err(Error::http(502, gateway_message(&response, "换取令牌失败")).with_code("upstream_error"));
+    }
+    let token = response["data"]["token"].as_str().unwrap_or("").trim().to_string();
+    if token.is_empty() {
+        return Err(Error::http(502, "墨宝没有返回令牌").with_code("upstream_error"));
+    }
+    Ok((token.clone(), expires_at(&token)))
+}
+
 fn normalize(params: &Value) -> Result<Value> {
     let source = &params["source"];
     let payload = &source["payload"];
-    let (raw_key, raw_base) = match source["kind"].as_str() {
+    let (raw_key, raw_base, bot, uid) = match source["kind"].as_str() {
         Some("manual") => (
             text(payload, KEY_FIELDS),
             text(payload, BASE_FIELDS),
+            bot_token_of(payload),
+            user_id_of(payload),
         ),
         Some("file_text") => {
             let content = source["content"].as_str().unwrap_or("").trim();
             if content.starts_with('{') {
                 let parsed: Value = serde_json::from_str(content)
                     .map_err(|_| Error::http(400, "令牌 JSON 格式无效"))?;
-                (text(&parsed, KEY_FIELDS), text(&parsed, BASE_FIELDS))
+                (
+                    text(&parsed, KEY_FIELDS),
+                    text(&parsed, BASE_FIELDS),
+                    bot_token_of(&parsed),
+                    user_id_of(&parsed),
+                )
             } else {
-                (content.to_string(), String::new())
+                (content.to_string(), String::new(), String::new(), 0)
             }
         }
         _ => {
             return Err(Error::http(
                 400,
-                "请粘贴墨宝网关签发的访问令牌（也支持含 token 字段的 JSON）",
+                "请粘贴墨宝访问令牌，或导入客户端数据文件（mobook.json）",
             ))
         }
+    };
+    // 只给了设备凭据（客户端导出的 mobook.json）：拿 botToken 现场换一枚会话令牌。
+    let (raw_key, from_file_bot) = if raw_key.trim().is_empty() && !bot.is_empty() {
+        let (token, _expiry) = exchange_bot_token(&bot, uid)?;
+        (token, true)
+    } else {
+        (raw_key, false)
     };
     let key = raw_key.trim().to_string();
     if key.is_empty() {
@@ -898,18 +957,20 @@ fn normalize(params: &Value) -> Result<Value> {
     }
     let explicit = text(params, &["name"]);
     let name = if explicit.is_empty() {
-        if key.is_empty() {
-            String::new()
-        } else {
-            format!("墨宝 {}", tail(&key))
-        }
+        format!("墨宝 {}", tail(&key))
     } else {
         explicit
     };
     if name.chars().count() > 256 || name.chars().any(char::is_control) || name.contains(&key) {
         return Err(Error::http(400, "账号备注过长、含控制字符或完整令牌"));
     }
-    let secret = json!({ "apiKey": key, "name": name, "baseUrl": base });
+    let mut secret = json!({ "apiKey": key, "name": name, "baseUrl": base, "uid": uid });
+    if !bot.is_empty() {
+        secret["botToken"] = json!(bot);
+    }
+    if from_file_bot {
+        secret["source"] = json!("mobook.json");
+    }
     Ok(json!({
         "identity": identity(&secret)?,
         "public": view(&secret),
@@ -932,7 +993,7 @@ fn auth_methods(locale: &str) -> Value {
                 "type": "api",
                 "label": labels[0],
                 "prompts": [
-                    { "key": "apiKey", "type": "text", "label": "访问令牌", "secret": true },
+                    { "key": "credentialJson", "type": "text", "label": "访问令牌 / 凭证文件内容", "secret": true },
                     { "key": "baseUrl", "type": "text", "label": "网关地址（留空用官方）", "secret": false }
                 ],
                 "instructions": labels[1]
