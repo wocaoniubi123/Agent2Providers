@@ -104,8 +104,10 @@ pub fn query() -> Result<Value> {
             .filter(|package| package["expiresAt"].as_i64() == Some(expires))
             .filter_map(|package| package["remaining"].as_f64())
             .sum::<f64>();
-        window["runsOut"] = json!(expiring);
-        window["runsOutAt"] = json!(expires);
+        // 前端「窗口额度」读的是 expiresAt / expiresAmount；
+        // 早先写的 runsOut / runsOutAt 只有脚本插件那条链会翻译，wasm 这边等于没写。
+        window["expiresAmount"] = json!(expiring);
+        window["expiresAt"] = json!(expires);
     }
     windows.push(window);
     let mut report = json!({ "provider": endpoints::PROVIDER,
