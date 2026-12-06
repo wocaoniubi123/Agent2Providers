@@ -1147,10 +1147,14 @@ fn usage_query() -> Result<Value> {
         if let Some(rows) = flows["data"]["list"].as_array() {
             for row in rows {
                 let status = row["batchPointStatus"].as_i64().unwrap_or(0);
+                // 上游用 -1 表示这批已经失效（用完或已到期），不再计入。
                 if status == -1 {
                     continue;
                 }
                 let point = row["pointAmount"].as_i64().unwrap_or(0);
+                if point <= 0 {
+                    continue;
+                }
                 let expiry = row["batchPointExpiryDate"].as_i64().unwrap_or(0);
                 let expire_at = expiry.saturating_mul(1000);
                 // 已过期的批次不再计入，免得把作废的额度算进总量。
@@ -1159,25 +1163,42 @@ fn usage_query() -> Result<Value> {
                 }
                 batches.push(json!({
                     "name": row["desc"],
-                    "remain": point,
-                    "total": point,
-                    "expireAt": expire_at,
-                    // 宿主只把「积分」当成可累加的单位，写别的单位徽章就只剩份数。
-                    "unit": "积分"
+                    "grant": point,
+                    "expireAt": expire_at
                 }));
             }
         }
     }
-    // 明细按到期时间从早到晚，越早到期的越靠前。
+    // 上游只给每批「发了多少」，不给「还剩多少」，所以拿余额反推：
+    // 按到期时间从早到晚一层层扣，扣光的那批直接不列。实测墨宝先扣快到期的
+    // （失效批次全是到期日更早的那几批）。
     batches.sort_by_key(|item| item["expireAt"].as_i64().unwrap_or(i64::MAX));
-    let total: i64 = batches
+    let granted: i64 = batches
         .iter()
-        .filter_map(|item| item["total"].as_i64())
+        .filter_map(|item| item["grant"].as_i64())
         .sum();
+    let mut unspent = granted.saturating_sub(amount).max(0);
+    let mut credits = Vec::new();
+    for item in &batches {
+        let grant = item["grant"].as_i64().unwrap_or(0);
+        let remain = grant.saturating_sub(unspent).max(0);
+        unspent = unspent.saturating_sub(grant);
+        if remain <= 0 {
+            continue;
+        }
+        credits.push(json!({
+            "name": item["name"],
+            "remain": remain,
+            "total": grant,
+            "expireAt": item["expireAt"],
+            // 宿主只把「积分」当成可累加的单位，写别的单位徽章就只剩份数。
+            "unit": "积分"
+        }));
+    }
     let week = now.saturating_add(7 * 24 * 3600 * 1000);
     let mut soon_at = 0i64;
     let mut soon_amount = 0i64;
-    for item in &batches {
+    for item in &credits {
         let Some(at) = item["expireAt"].as_i64() else {
             continue;
         };
@@ -1192,18 +1213,19 @@ fn usage_query() -> Result<Value> {
         "available": amount,
         // 宿主只把「积分」当可累加单位，写「墨滴」就只剩份数、算不出金额。
         "unit": "积分",
-        "credits": batches,
+        "credits": credits,
         "expiresAt": if soon_at > 0 { json!(soon_at) } else { Value::Null },
         "expiresAmount": if soon_amount > 0 { json!(soon_amount) } else { Value::Null },
-        "raw": { "grantedTotal": total, "used": total.saturating_sub(amount) },
+        "raw": { "grantedTotal": granted, "used": granted.saturating_sub(amount),
+            "order": "earliest-first" },
         "quotaSources": [{
             "id": "inkdrop",
             "provider": "mobook-claw",
             "label": "墨滴余额",
             "unit": "墨滴",
             "remaining": amount,
-            "total": if total > 0 { json!(total) } else { Value::Null },
-            "used": if total > 0 { json!(total - amount) } else { Value::Null },
+            "total": if granted > 0 { json!(granted) } else { Value::Null },
+            "used": if granted > 0 { json!(granted.saturating_sub(amount)) } else { Value::Null },
             "unlimited": false,
             "expiresAt": if soon_at > 0 { json!(soon_at) } else { Value::Null },
             "expiresAmount": if soon_amount > 0 { json!(soon_amount) } else { Value::Null }
