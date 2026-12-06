@@ -5,6 +5,14 @@
 use agent2api_wasm_sdk::{Error, Result};
 
 pub const CLOUD: &str = "https://agentarts.cn-southwest-2.myhuaweicloud.com";
+/// 余额 / 签到那一组接口的固定基址。
+///
+/// 跟模型网关不是一个域名：模型走账号自己的 `maasBaseUrl`
+/// （`modelgw-xxxx.officeace.cn-southwest-2....`），而订阅、积分费率、
+/// 每日奖励这三条走裸 `officeace.cn-southwest-2....`。
+/// 拼错域名上游直接 403 且响应体为空，界面上显示成「账号服务器访问被拦截」，
+/// 看不出是域名问题。
+pub const SUBSCRIPTION: &str = "https://officeace.cn-southwest-2.huaweicloud-agentarts.com";
 pub const AUTH: &str = "https://auth.huaweicloud.com";
 pub const IAM: &str = "https://iam.myhuaweicloud.com";
 pub const TOKEN: &str = "https://sts.cn-north-4.myhuaweicloud.com/v1/oauth2/tokens";
