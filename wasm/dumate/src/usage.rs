@@ -53,26 +53,98 @@ pub fn packages(value: &Value, protected: &[String]) -> Result<Vec<Value>> {
     Ok(rows)
 }
 
-pub fn sources(report: &Value) -> Value {
-    // 不再从 windows[] 里找：那份数组已经不出，读数直接从 report 顶层取。
-    let Some(remaining) = util::number(&report["available"]) else {
-        return json!([]);
-    };
-    json!([{
-        "id": "points", "provider": endpoints::PROVIDER, "label": "搭子积分",
-        "remaining": remaining,
-        "total": report["total"], "used": report["used"],
-        "expiresAt": report["expiresAt"], "expiresAmount": report["expiresAmount"],
-        "unit": "积分", "unlimited": false
-    }])
+/// 积分明细行。前端 accounts-usage.ts:117 读 credits[]，不认 packages[]；
+/// 字段名也不同：这份要 remain / expireAt，packages 里叫 remaining / expiresAt。
+///
+/// 刻意不给 startAt（发放时间）：前端 groupCreditRowsByDate 会按发放日把同一批
+/// 积分并成一段，用户就看不到逐包明细。只给 expireAt 才能平铺。
+/// 顺序按到期从近到远排：前端组内保留后端顺序（accounts-credit-detail-data.ts:406）。
+fn credit_rows(packages: &[Value]) -> Vec<Value> {
+    let mut ordered: Vec<&Value> = packages.iter().collect();
+    ordered.sort_by_key(|package| package["expiresAt"].as_i64().unwrap_or(i64::MAX));
+    ordered
+        .into_iter()
+        .map(|package| {
+            let label = package["label"].as_str().unwrap_or("");
+            let package_type = package["packageType"].as_str().unwrap_or("");
+            let source = package["source"].as_str().unwrap_or("");
+            let raw = if source.trim().is_empty() {
+                label.trim()
+            } else {
+                source.trim()
+            };
+            // 上游给的 source 是内部代号（login_bonus 之类），翻成人话再上界面。
+            let name = match raw {
+                "login_bonus" => "登录奖励".to_string(),
+                "daily_login_grant" => "每日登录赠送".to_string(),
+                "growth_plan_2026_bonus" => "成长计划奖励".to_string(),
+                "invite_bonus" => "邀请奖励".to_string(),
+                "" => "积分包".to_string(),
+                other => {
+                    if !package_type.is_empty() && !package_type.eq_ignore_ascii_case(other) {
+                        format!("{other} · {package_type}")
+                    } else {
+                        other.to_string()
+                    }
+                }
+            };
+            let mut row = json!({
+                "id": package["id"],
+                "name": name,
+                "remain": package["remaining"],
+                "total": package["total"],
+                "used": package["used"],
+                "expireAt": package["expiresAt"],
+                "unit": "积分"
+            });
+            if !source.is_empty() {
+                row["grantReason"] = json!(source);
+            }
+            row
+        })
+        .collect()
 }
 
-pub fn query() -> Result<Value> {
-    let current = account::current()?;
-    let data = overview(&current)?;
-    let protected = current.protected();
-    let rows = packages(&data, &protected)?;
-    let now = util::now()?;
+pub fn sources(report: &Value) -> Value {
+    let wallet = report["wallets"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .find(|wallet| wallet["type"] == "points" || wallet["displayName"] == "搭子积分");
+    let legacy_window = report["windows"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .find(|window| window["name"] == "搭子积分" || window["label"] == "搭子积分");
+    let remaining = util::number(&report["available"])
+        .or_else(|| wallet.and_then(|wallet| util::number(&wallet["remaining"]).or_else(|| util::number(&wallet["balance"]))))
+        .or_else(|| legacy_window.and_then(|window| util::number(&window["remaining"]).or_else(|| util::number(&window["balance"]))));
+    let total = util::number(&report["total"])
+        .or_else(|| wallet.and_then(|wallet| util::number(&wallet["limit"]).or_else(|| util::number(&wallet["total"]))))
+        .or_else(|| legacy_window.and_then(|window| util::number(&window["total"])));
+    let used = util::number(&report["used"])
+        .or_else(|| wallet.and_then(|wallet| util::number(&wallet["used"])))
+        .or_else(|| legacy_window.and_then(|window| util::number(&window["used"])));
+    match remaining {
+        Some(remaining) => json!([{
+            "id": "points",
+            "provider": endpoints::PROVIDER,
+            "label": "搭子积分",
+            "remaining": remaining,
+            "total": total,
+            "used": used,
+            // 本 fork 加的：宿主积分格显示「7 天到期 X」靠这两个字段。
+            "expiresAt": report["expiresAt"],
+            "expiresAmount": report["expiresAmount"],
+            "unit": "积分",
+            "unlimited": false
+        }]),
+        None => json!([]),
+    }
+}
+
+fn build_report(data: &Value, protected: &[String], now: i64) -> Result<Value> {
+    let rows = packages(data, protected)?;
     let packages = rows
         .into_iter()
         .filter(|package| {
@@ -81,7 +153,7 @@ pub fn query() -> Result<Value> {
                 .is_none_or(|expires| expires > now)
         })
         .collect::<Vec<_>>();
-    let (total, used, remaining) = amounts(&data);
+    let (total, used, remaining) = amounts(data);
     // 这里刻意不出 windows[]：宿主一旦看到非空的 windows，就按「分窗口额度」
     // 多行样式渲染（accounts-panels.tsx:1192 + usageSummary:640）；只给
     // available + credits 才会落进「可用 X 积分 · 7天 Y」那种紧凑格。
@@ -106,53 +178,51 @@ pub fn query() -> Result<Value> {
         }
         None => (Value::Null, Value::Null),
     };
-    let mut report = json!({ "provider": endpoints::PROVIDER,
-        "plan": match data["isSubscribed"].as_bool() { Some(true) => "搭子订阅账号", Some(false) => "搭子体验账号", None => "百度搭子" },
-        "unit": "积分", "available": remaining, "total": total, "used": used,
-        "expiresAt": expires_at, "expiresAmount": expires_amount,
+    let mut wallets = Vec::new();
+    if remaining.is_some() || total.is_some() || used.is_some() {
+        wallets.push(json!({
+            "type": "points",
+            "displayName": "搭子积分",
+            "balance": remaining,
+            "remaining": remaining,
+            "limit": total,
+            "used": used,
+            "unit": "积分"
+        }));
+    }
+    let credits = credit_rows(&packages);
+    let mut report = json!({
+        "provider": endpoints::PROVIDER,
+        "plan": match data["isSubscribed"].as_bool() {
+            Some(true) => "搭子订阅账号",
+            Some(false) => "搭子体验账号",
+            None => "百度搭子"
+        },
+        "available": remaining,
+        "total": total,
+        "used": used,
+        "expiresAt": expires_at,
+        "expiresAmount": expires_amount,
+        "unit": "积分",
+        "wallets": wallets,
+        "credits": credits,
         "packages": packages,
         "throttled": data["modelThrottleInfo"]["throttled"].as_bool(),
-        "message": "积分包和到期时间来自官方接口；缺少读数时留空，不估算余额。" });
+        "message": "积分包和到期时间来自官方接口；缺少读数时留空，不估算余额。"
+    });
     if remaining.is_none() {
         report["error"] = json!("百度搭子接口未返回完整的总积分与已用积分，剩余积分未知");
     }
-    // 前端的「积分明细」读的是 credits[]（accounts-usage.ts:117），不认 packages[]。
-    // 两边的字段名也有出入：这份清单要 remain / grantAt / expireAt，packages 里叫
-    // remaining / grantedAt / expiresAt，所以这里逐个改一次名。
-    //
-    // 顺序按到期时间从近到远排：前端 groupCreditRowsByDate 只按发放日分组、
-    // 组内保留后端给的顺序（accounts-credit-detail-data.ts:406），所以排在这里才生效。
-    let mut ordered = packages.clone();
-    ordered.sort_by_key(|package| package["expiresAt"].as_i64().unwrap_or(i64::MAX));
-    let credits: Vec<Value> = ordered
-        .iter()
-        .map(|package| {
-            let raw = ["source", "label"]
-                .iter()
-                .filter_map(|key| package[*key].as_str())
-                .map(str::trim)
-                .find(|text| !text.is_empty())
-                .unwrap_or("");
-            // 上游给的 source 是内部代号（login_bonus 之类），翻成人话再上界面。
-            let name = match raw {
-                "login_bonus" => "登录奖励",
-                "daily_login_grant" => "每日登录赠送",
-                "growth_plan_2026_bonus" => "成长计划奖励",
-                "invite_bonus" => "邀请奖励",
-                "" => "积分包",
-                other => other,
-            };
-            json!({ "name": name,
-                "remain": package["remaining"],
-                "total": package["total"],
-                "used": package["used"],
-                "expireAt": package["expiresAt"],
-                "unit": "积分" })
-        })
-        .collect();
-    report["credits"] = json!(credits);
     report["quotaSources"] = sources(&report);
     Ok(report)
+}
+
+pub fn query() -> Result<Value> {
+    let current = account::current()?;
+    let data = overview(&current)?;
+    let protected = current.protected();
+    let now = util::now()?;
+    build_report(&data, &protected, now)
 }
 
 pub fn records(payload: &Value, charge: bool) -> Result<Value> {
@@ -172,4 +242,59 @@ pub fn records(payload: &Value, charge: bool) -> Result<Value> {
         end / 1000
     );
     current.web("GET", &path, None)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn build_report_exposes_available_credits_and_points_source() -> Result<()> {
+        let now = 1_795_000_000_000_i64;
+        let payload = json!({
+            "isSubscribed": true,
+            "totalPoints": 5310.0,
+            "usedPoints": 0.0,
+            "subscription": [{
+                "status": "active",
+                "packageType": "月度订阅",
+                "source": "会员发放",
+                "totalPoints": 3000.0,
+                "usedPoints": 0.0,
+                "startDate": 1_794_000_000_000_i64,
+                "expireDate": 1_795_968_000_000_i64
+            }],
+            "incremental": [{
+                "status": "active",
+                "packageType": "每日签到",
+                "source": "登录奖励",
+                "totalPoints": 2310.0,
+                "usedPoints": 0.0,
+                "startDate": 1_794_500_000_000_i64,
+                "expireDate": 1_795_500_000_000_i64
+            }]
+        });
+        let report = build_report(&payload, &[], now)?;
+        assert_eq!(report["available"], json!(5310.0));
+        assert_eq!(report["unit"], json!("积分"));
+        assert!(report.get("windows").is_none());
+        assert_eq!(report["quotaSources"][0]["id"], json!("points"));
+        assert_eq!(report["quotaSources"][0]["remaining"], json!(5310.0));
+        // credit_rows 现在按到期从近到远排序（本 fork 的平铺需求），断言改成按值查找，
+        // 不依赖下标的先后。
+        let credits = report["credits"].as_array().cloned().unwrap_or_default();
+        assert!(credits.iter().any(|row| row["remain"] == json!(3000.0)));
+        assert!(credits
+            .iter()
+            .any(|row| row["expireAt"] == json!(1_795_968_000_000_i64)));
+        assert_eq!(credits[0]["expireAt"], json!(1_795_500_000_000_i64));
+        assert!(credits.iter().all(|row| row.get("startAt").is_none()));
+        assert_eq!(report["packages"][0]["remaining"], json!(3000.0));
+        // 兼容旧缓存形状传给 quota.sources
+        let legacy = json!({
+            "windows": [{ "name": "搭子积分", "remaining": 5310.0, "total": 5310.0, "used": 0.0 }]
+        });
+        assert_eq!(sources(&legacy)[0]["remaining"], json!(5310.0));
+        Ok(())
+    }
 }

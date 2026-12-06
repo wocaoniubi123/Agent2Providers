@@ -81,4 +81,3 @@ pub fn safe_text(text: &str, protected: &[String], limit: usize) -> String {
         .take(limit)
         .collect()
 }
-
