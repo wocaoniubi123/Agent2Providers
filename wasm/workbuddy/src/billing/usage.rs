@@ -316,14 +316,14 @@ pub fn credit_packs_from(usage: &Value) -> Vec<Value> {
                 "name".into(),
                 item.get("name").cloned().unwrap_or(json!("")),
             );
-            // 不再带 createAt → grantAt：前端按发放日把明细切成「今天 / 昨天 / 11-20」
-            // 这些块，块与块之间按发放日排，到期最近的那条反而会被埋到中间某块里。
-            // 只说到期日，全部落进同一组，一条直排下来。
+            // 不再带 createAt → grantAt、也不带 startAt：前端算分组用的是
+            // grantAt，缺了就退回 startAt（accounts-credit-detail-data.ts:309），
+            // 只要这两个里有一个，明细就会被切成「今天 / 昨天 / 11-20」这些块。
+            // 两个都不给，所有行落进同一组，按下面的 expireAt 顺序一条直排。
             for (from, to) in [
                 ("total", "total"),
                 ("used", "used"),
                 ("left", "remain"),
-                ("startAt", "startAt"),
                 ("expireAt", "expireAt"),
                 ("refreshAt", "refreshAt"),
                 ("grantReason", "grantReason"),
