@@ -118,6 +118,37 @@ pub fn query() -> Result<Value> {
     if remaining.is_none() {
         report["error"] = json!("百度搭子接口未返回完整的总积分与已用积分，剩余积分未知");
     }
+    // 前端的「积分明细」读的是 credits[]（accounts-usage.ts:117），不认 packages[]。
+    // 两边的字段名也有出入：这份清单要 remain / grantAt / expireAt，packages 里叫
+    // remaining / grantedAt / expiresAt，所以这里逐个改一次名。
+    let credits: Vec<Value> = packages
+        .iter()
+        .map(|package| {
+            let raw = ["source", "label"]
+                .iter()
+                .filter_map(|key| package[*key].as_str())
+                .map(str::trim)
+                .find(|text| !text.is_empty())
+                .unwrap_or("");
+            // 上游给的 source 是内部代号（login_bonus 之类），翻成人话再上界面。
+            let name = match raw {
+                "login_bonus" => "登录奖励",
+                "daily_login_grant" => "每日登录赠送",
+                "growth_plan_2026_bonus" => "成长计划奖励",
+                "invite_bonus" => "邀请奖励",
+                "" => "积分包",
+                other => other,
+            };
+            json!({ "name": name,
+                "remain": package["remaining"],
+                "total": package["total"],
+                "used": package["used"],
+                "grantAt": package["grantedAt"],
+                "expireAt": package["expiresAt"],
+                "unit": "积分" })
+        })
+        .collect();
+    report["credits"] = json!(credits);
     report["quotaSources"] = sources(&report);
     Ok(report)
 }
