@@ -119,7 +119,12 @@ pub fn query() -> Result<Value> {
     // 前端的「积分明细」读的是 credits[]（accounts-usage.ts:117），不认 packages[]。
     // 两边的字段名也有出入：这份清单要 remain / grantAt / expireAt，packages 里叫
     // remaining / grantedAt / expiresAt，所以这里逐个改一次名。
-    let credits: Vec<Value> = packages
+    //
+    // 顺序按到期时间从近到远排：前端 groupCreditRowsByDate 只按发放日分组、
+    // 组内保留后端给的顺序（accounts-credit-detail-data.ts:406），所以排在这里才生效。
+    let mut ordered = packages.clone();
+    ordered.sort_by_key(|package| package["expiresAt"].as_i64().unwrap_or(i64::MAX));
+    let credits: Vec<Value> = ordered
         .iter()
         .map(|package| {
             let raw = ["source", "label"]
@@ -141,7 +146,6 @@ pub fn query() -> Result<Value> {
                 "remain": package["remaining"],
                 "total": package["total"],
                 "used": package["used"],
-                "grantAt": package["grantedAt"],
                 "expireAt": package["expiresAt"],
                 "unit": "积分" })
         })
