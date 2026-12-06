@@ -54,19 +54,17 @@ pub fn packages(value: &Value, protected: &[String]) -> Result<Vec<Value>> {
 }
 
 pub fn sources(report: &Value) -> Value {
-    let source = report["windows"]
-        .as_array()
-        .into_iter()
-        .flatten()
-        .find(|window| window["name"] == "搭子积分");
-    match source {
-        Some(window) if util::number(&window["remaining"]).is_some() => json!([{
-            "id": "points", "provider": endpoints::PROVIDER, "label": "搭子积分",
-            "remaining": window["remaining"], "total": window["total"], "used": window["used"],
-            "unit": "积分", "unlimited": false
-        }]),
-        _ => json!([]),
-    }
+    // 不再从 windows[] 里找：那份数组已经不出，读数直接从 report 顶层取。
+    let Some(remaining) = util::number(&report["available"]) else {
+        return json!([]);
+    };
+    json!([{
+        "id": "points", "provider": endpoints::PROVIDER, "label": "搭子积分",
+        "remaining": remaining,
+        "total": report["total"], "used": report["used"],
+        "expiresAt": report["expiresAt"], "expiresAmount": report["expiresAmount"],
+        "unit": "积分", "unlimited": false
+    }])
 }
 
 pub fn query() -> Result<Value> {
@@ -84,10 +82,9 @@ pub fn query() -> Result<Value> {
         })
         .collect::<Vec<_>>();
     let (total, used, remaining) = amounts(&data);
-    let mut windows = Vec::new();
-    let mut window = json!({ "name": "搭子积分", "label": "搭子积分", "total": total,
-        "used": used, "remaining": remaining, "balance": remaining,
-        "display": remaining.map(util::display), "unit": "积分", "aside": false });
+    // 这里刻意不出 windows[]：宿主一旦看到非空的 windows，就按「分窗口额度」
+    // 多行样式渲染（accounts-panels.tsx:1192 + usageSummary:640）；只给
+    // available + credits 才会落进「可用 X 积分 · 7天 Y」那种紧凑格。
     let first_expiry = packages
         .iter()
         .filter(|package| {
@@ -98,21 +95,22 @@ pub fn query() -> Result<Value> {
         .filter_map(|package| package["expiresAt"].as_i64())
         .filter(|expires| *expires > now)
         .min();
-    if let Some(expires) = first_expiry {
-        let expiring = packages
-            .iter()
-            .filter(|package| package["expiresAt"].as_i64() == Some(expires))
-            .filter_map(|package| package["remaining"].as_f64())
-            .sum::<f64>();
-        // 前端「窗口额度」读的是 expiresAt / expiresAmount；
-        // 早先写的 runsOut / runsOutAt 只有脚本插件那条链会翻译，wasm 这边等于没写。
-        window["expiresAmount"] = json!(expiring);
-        window["expiresAt"] = json!(expires);
-    }
-    windows.push(window);
+    let (expires_at, expires_amount) = match first_expiry {
+        Some(expires) => {
+            let expiring = packages
+                .iter()
+                .filter(|package| package["expiresAt"].as_i64() == Some(expires))
+                .filter_map(|package| package["remaining"].as_f64())
+                .sum::<f64>();
+            (json!(expires), json!(expiring))
+        }
+        None => (Value::Null, Value::Null),
+    };
     let mut report = json!({ "provider": endpoints::PROVIDER,
         "plan": match data["isSubscribed"].as_bool() { Some(true) => "搭子订阅账号", Some(false) => "搭子体验账号", None => "百度搭子" },
-        "unit": "积分", "windows": windows, "packages": packages,
+        "unit": "积分", "available": remaining, "total": total, "used": used,
+        "expiresAt": expires_at, "expiresAmount": expires_amount,
+        "packages": packages,
         "throttled": data["modelThrottleInfo"]["throttled"].as_bool(),
         "message": "积分包和到期时间来自官方接口；缺少读数时留空，不估算余额。" });
     if remaining.is_none() {
