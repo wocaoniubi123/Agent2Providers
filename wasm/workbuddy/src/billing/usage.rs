@@ -305,7 +305,7 @@ pub fn subscription_of(usage: &Value) -> Option<Value> {
 }
 
 pub fn credit_packs_from(usage: &Value) -> Vec<Value> {
-    usage
+    let mut rows: Vec<Value> = usage
         .get("resources")
         .and_then(Value::as_array)
         .into_iter()
@@ -316,11 +316,13 @@ pub fn credit_packs_from(usage: &Value) -> Vec<Value> {
                 "name".into(),
                 item.get("name").cloned().unwrap_or(json!("")),
             );
+            // 不再带 createAt → grantAt：前端按发放日把明细切成「今天 / 昨天 / 11-20」
+            // 这些块，块与块之间按发放日排，到期最近的那条反而会被埋到中间某块里。
+            // 只说到期日，全部落进同一组，一条直排下来。
             for (from, to) in [
                 ("total", "total"),
                 ("used", "used"),
                 ("left", "remain"),
-                ("createAt", "grantAt"),
                 ("startAt", "startAt"),
                 ("expireAt", "expireAt"),
                 ("refreshAt", "refreshAt"),
@@ -335,5 +337,8 @@ pub fn credit_packs_from(usage: &Value) -> Vec<Value> {
             }
             Value::Object(row)
         })
-        .collect()
+        .collect();
+    // 按到期时间从近到远；没有到期日的排在最后。
+    rows.sort_by_key(|row| row.get("expireAt").and_then(Value::as_i64).unwrap_or(i64::MAX));
+    rows
 }

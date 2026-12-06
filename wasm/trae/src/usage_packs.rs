@@ -333,9 +333,9 @@ pub fn credit_rows(packs: &[Pack], unit: &str) -> Vec<Value> {
         if pool_unit != unit {
             row["unit"] = json!(pool_unit);
         }
-        if let Some(at) = util::millis(&pack.base["start_time"]) {
-            row["grantAt"] = json!(at);
-        }
+        // 不写 grantAt：前端会按发放日把明细切成「今天 / 昨天 / 11-20」这些块，
+        // 块与块之间按发放日排，到期最近的那条反倒埋在中间。只留 expireAt，
+        // 所有行落进同一组，按下面那行排序一条直排。
         let expire = expire_millis(pack);
         if let Some(at) = expire {
             row["expireAt"] = json!(at);
