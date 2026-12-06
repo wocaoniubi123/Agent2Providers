@@ -3,16 +3,43 @@
 use super::{argon, util};
 use agent2api_wasm_sdk::{json, Value};
 
+fn has_token(slug: &str, token: &str) -> bool {
+    let bytes = slug.as_bytes();
+    let mut start = 0;
+    while let Some(offset) = slug[start..].find(token) {
+        let idx = start + offset;
+        let end = idx + token.len();
+        let before_ok = idx == 0 || !bytes[idx - 1].is_ascii_alphanumeric();
+        let after_ok = end == bytes.len() || !bytes[end].is_ascii_alphanumeric();
+        if before_ok && after_ok {
+            return true;
+        }
+        start = idx + 1;
+    }
+    false
+}
+
 pub fn normalize_tier(raw: &str) -> String {
-    let lower = raw.to_ascii_lowercase();
+    let trimmed = raw.trim();
+    let lower = trimmed.to_ascii_lowercase();
+    let slug = lower.replace('_', "-");
     if lower.contains("ultra") || lower.contains("helium") {
-        "Ultra".into()
+        if slug == "g1-ultra-lite-tier"
+            || slug.contains("ultra-lite")
+            || has_token(&slug, "5x")
+        {
+            "Ultra 5X".into()
+        } else if slug == "g1-ultra-tier" || has_token(&slug, "20x") {
+            "Ultra 20X".into()
+        } else {
+            "Ultra".into()
+        }
     } else if lower.contains("free") || lower.contains("starter") {
         "Free".into()
     } else if lower.contains("pro") || lower.contains("premium") || lower.contains("advanced") {
         "Pro".into()
     } else {
-        raw.trim().into()
+        trimmed.into()
     }
 }
 pub fn group_name(raw: &str) -> String {
@@ -35,7 +62,7 @@ pub fn group_name(raw: &str) -> String {
     }
 }
 fn raw_window(bucket: &Value) -> String {
-    util::text(bucket, &["window", "bucketId", "bucket_id"])
+    util::text(bucket, &["window", "bucketId", "bucket_id", "id"])
 }
 pub fn window_code(bucket: &Value) -> String {
     let raw = raw_window(bucket);
@@ -53,16 +80,22 @@ pub fn window_code(bucket: &Value) -> String {
     }
 }
 fn window_name(bucket: &Value) -> String {
-    let name = util::text(bucket, &["displayName", "display_name"]);
+    match window_code(bucket).as_str() {
+        "weekly" => return "每周".into(),
+        "5h" => return "5 小时".into(),
+        "daily" => return "每日".into(),
+        "monthly" => return "每月".into(),
+        _ => {}
+    }
+    let name = util::text(bucket, &["displayName", "display_name", "name"]);
     if !name.is_empty() {
         return name;
     }
     let raw = raw_window(bucket);
-    match window_code(bucket).as_str() {
-        "weekly" => "每周".into(),
-        "5h" => "5 小时".into(),
-        _ if raw.is_empty() => "额度".into(),
-        _ => raw,
+    if raw.is_empty() {
+        "额度".into()
+    } else {
+        raw
     }
 }
 pub fn percent_text(value: f64) -> String {
@@ -256,7 +289,29 @@ pub fn wallets_with_models(
 
     let mut parsed_groups: Vec<GroupEntries> = Vec::new();
     for group in payload["groups"].as_array().into_iter().flatten() {
-        let group_name = group_name(&util::text(group, &["displayName", "display_name"]));
+        let mut group_name =
+            group_name(&util::text(group, &["displayName", "display_name", "name"]));
+        if group_name.is_empty() {
+            let inferred = group["buckets"]
+                .as_array()
+                .into_iter()
+                .flatten()
+                .find_map(|b| {
+                    let bid = util::text(b, &["bucketId", "bucket_id", "id"]).to_ascii_lowercase();
+                    if bid.contains("argon") {
+                        Some("Gemini 4 Argon")
+                    } else if bid.starts_with("3p-") || bid.contains("claude") || bid.contains("gpt") {
+                        Some("Claude/GPT")
+                    } else if bid.starts_with("gemini") {
+                        Some("Gemini")
+                    } else {
+                        None
+                    }
+                });
+            if let Some(name) = inferred {
+                group_name = name.into();
+            }
+        }
         let mut has_5h = false;
         let mut exhausted_weekly_models = None;
         let mut entries = Vec::new();
@@ -276,7 +331,7 @@ pub fn wallets_with_models(
             } else {
                 format!("{group_name} · {window}")
             };
-            let raw_key = util::text(bucket, &["bucketId", "bucket_id"]);
+            let raw_key = util::text(bucket, &["bucketId", "bucket_id", "id"]);
             let reset = (fraction < 1.0)
                 .then(|| util::rfc3339(&util::text(bucket, &["resetTime", "reset_time"])))
                 .flatten();
@@ -904,5 +959,26 @@ mod tests {
         );
         assert!(windows[0].get("constrainedByModel").is_none());
         assert!(windows[1].get("constrainedByModel").is_none());
+    }
+
+    #[test]
+    fn normalize_tier_distinguishes_ultra_5x_and_20x() {
+        assert_eq!(super::normalize_tier("g1-ultra-lite-tier"), "Ultra 5X");
+        assert_eq!(super::normalize_tier("G1_ULTRA_LITE_TIER"), "Ultra 5X");
+        assert_eq!(super::normalize_tier("g1-ultra-5x-tier"), "Ultra 5X");
+        assert_eq!(super::normalize_tier("Google AI Ultra (5x)"), "Ultra 5X");
+
+        assert_eq!(super::normalize_tier("g1-ultra-tier"), "Ultra 20X");
+        assert_eq!(super::normalize_tier("G1_ULTRA_TIER"), "Ultra 20X");
+        assert_eq!(super::normalize_tier("g1-ultra-20x-tier"), "Ultra 20X");
+        assert_eq!(super::normalize_tier("Google AI Ultra 20X"), "Ultra 20X");
+
+        assert_eq!(super::normalize_tier("Google AI Ultra"), "Ultra");
+        assert_eq!(super::normalize_tier("helium"), "Ultra");
+        assert_eq!(super::normalize_tier("g1-ultra-25x-tier"), "Ultra");
+
+        assert_eq!(super::normalize_tier("g1-pro-tier"), "Pro");
+        assert_eq!(super::normalize_tier("free-tier"), "Free");
+        assert_eq!(super::normalize_tier("standard-tier"), "standard-tier");
     }
 }
