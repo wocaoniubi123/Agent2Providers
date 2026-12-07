@@ -570,8 +570,13 @@ pub fn register_send(params: &Value) -> Result<Value> {
         state,
         challenge,
     );
+    // 邀请码走 `invite_code`：
+    // 上游落地页的 JS 把 `?invite_code=` 这组参数种成 `.krowork.com` 域的 cookie
+    // （白名单：invite_code / channel_id / utm_* / kol_id），注册页在子域
+    // `auth.krowork.com` 上能读到。账号里那段分享文案写的是 `referral_code`，
+    // 那个名字**不在白名单里**，会被直接跳过 —— 跟着它走就一定拿不到奖励。
     if let Some(code) = crate::invite_code() {
-        url.push_str("&referral_code=");
+        url.push_str("&invite_code=");
         url.push_str(&network::url_encode(&code));
     }
     let page = network::page(
@@ -634,6 +639,14 @@ pub fn register_send(params: &Value) -> Result<Value> {
         match cookies.iter_mut().find(|(key, _)| *key == name) {
             Some(slot) => slot.1 = value,
             None => cookies.push((name, value)),
+        }
+    }
+    // 注册页本身不往表单里回填邀请码（`referrer` 恒空、`invitationCode` 一填就 500），
+    // 所以只能靠这个 cookie 让服务端读到。
+    if let Some(code) = crate::invite_code() {
+        match cookies.iter_mut().find(|(key, _)| *key == "invite_code") {
+            Some(slot) => slot.1 = code,
+            None => cookies.push(("invite_code".to_string(), code)),
         }
     }
     let ticket = json!({

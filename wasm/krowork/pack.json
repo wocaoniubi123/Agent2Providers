@@ -2,7 +2,7 @@
   "id": "agent2api-wasm-krowork",
   "name": "KroWork",
   "description": "把 KroWork 国内站的模型对话反向代理成 OpenAI 兼容接口，支持手机号 + 验证码登录、流式透传与模型目录查询。",
-  "version": "0.2.2",
+  "version": "0.2.3",
   "protocol": 1,
   "providers": [
     { "id": "krowork", "label": "KroWork", "order": 210, "default_enabled": true }
