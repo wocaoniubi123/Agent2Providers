@@ -63,7 +63,7 @@ fn sha256_hex16(text: &str) -> String {
 }
 
 /// 只转义会破坏查询串的字符，其余按原样拼接。
-fn encode(value: &str) -> String {
+pub(crate) fn encode(value: &str) -> String {
     let mut out = String::new();
     for byte in value.bytes() {
         match byte {
@@ -339,7 +339,19 @@ fn redeem(code: &str, value: &Value, revision: u64) -> Result<Value> {
     }
     let mut credential = crate::credentials::Credential::from_secret(&Value::Null);
     credential.id_token = id_token;
-    credential.refresh_token = refresh.unwrap_or_default();
+    // 上游没给 refresh_token 时不能静默存空，否则后面续期必然失败。
+    credential.refresh_token = match refresh {
+        Some(value) if !value.trim().is_empty() => value.trim().to_string(),
+        _ => {
+            return Err(Error {
+                status: Some(502),
+                ..Error::new(format!(
+                    "WorkSwarm 授权成功但上游没返回 refresh_token（id_token 长度 {}），请重新登录",
+                    credential.id_token.chars().count()
+                ))
+            });
+        }
+    };
     credential.base_url = value["gateway"]["baseUrl"].as_str().unwrap_or(endpoints::BASE_URL).to_string();
     credential.models_path = value["gateway"]["modelsPath"].as_str().unwrap_or(endpoints::MODELS_PATH).to_string();
     credential.quota_path = value["gateway"]["quotaPath"].as_str().unwrap_or(endpoints::QUOTA_PATH).to_string();

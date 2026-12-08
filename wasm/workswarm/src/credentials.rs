@@ -75,13 +75,19 @@ impl Credential {
         } else {
             self.user_name.clone()
         };
-        json!({
-            "canRefresh": true,
-            "hasSession": true,
-            "longLived": true,
+        // 有 refresh_token 才算长期可用；带到期时间的账号由面板显示剩余寿命。
+        let renewable = !self.refresh_token.is_empty();
+        let mut value = json!({
+            "canRefresh": renewable,
+            "hasSession": !self.id_token.is_empty(),
+            "longLived": renewable,
             "name": name,
             "tokenTail": tail(&self.refresh_token)
-        })
+        });
+        if self.expires_at > 0 {
+            value["expiresAt"] = json!(self.expires_at);
+        }
+        value
     }
 
     pub fn models_url(&self) -> String {
@@ -149,13 +155,18 @@ pub fn view(secret: &Value) -> Value {
     } else {
         credential.user_name.clone()
     };
-    json!({
-        "canRefresh": true,
-        "hasSession": true,
-        "longLived": true,
+    let renewable = !credential.refresh_token.is_empty();
+    let mut view = json!({
+        "canRefresh": renewable,
+        "hasSession": !credential.id_token.is_empty(),
+        "longLived": renewable,
         "name": name,
         "tokenTail": tail(&credential.refresh_token)
-    })
+    });
+    if credential.expires_at > 0 {
+        view["expiresAt"] = json!(credential.expires_at);
+    }
+    view
 }
 
 pub fn identity(secret: &Value) -> Result<Value> {

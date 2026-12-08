@@ -26,15 +26,25 @@ pub fn grant(url: &str, body: &str) -> Result<(String, Option<String>)> {
         // 读掉正文标记连接结束，宿主据此不再补一次关闭。
         let payload = response.bytes(64 * 1024).unwrap_or_default();
         let body: Value = serde_json::from_slice(&payload).unwrap_or(Value::Null);
+        let raw = String::from_utf8_lossy(&payload).trim().to_string();
         // 上游明确说拒绝（带 error 字段）才判成要重新登录，否则当网关错误。
         let detail = body["error_description"]
             .as_str()
-            .or_else(|| body["error"].as_str());
-        let message = match detail {
+            .or_else(|| body["error"].as_str())
+            .map(str::to_string)
+            .or_else(|| {
+                if raw.is_empty() {
+                    None
+                } else {
+                    Some(raw.chars().take(300).collect())
+                }
+            });
+        let message = match &detail {
             Some(detail) => format!("WorkSwarm 凭据交换失败（HTTP {status}）{detail}"),
             None => format!("WorkSwarm 凭据交换失败（HTTP {status}）"),
         };
-        let out = if detail.is_some() { 401 } else { 502 };
+        let has_error = body["error"].is_string() || body["error_description"].is_string();
+        let out = if has_error { 401 } else { 502 };
         return Err(Error {
             status: Some(out),
             ..Error::coded(message, "login_required")
@@ -79,9 +89,29 @@ fn exchange(credential: &Credential) -> Result<(String, Option<String>)> {
     }
     let body = format!(
         "grant_type=refresh_token&refresh_token={}&client_id={}",
-        credential.refresh_token, credential.client_id
+        crate::login::encode(&credential.refresh_token),
+        crate::login::encode(&credential.client_id)
     );
-    grant(&credential.exchange_url, &body)
+    grant(&credential.exchange_url, &body).map_err(|error| {
+        // 带上本地令牌指纹，便于分辨是令牌存坏了还是上游改了规则。
+        let tail: String = {
+            let chars: Vec<char> = credential.refresh_token.chars().collect();
+            chars[chars.len().saturating_sub(4)..].iter().collect()
+        };
+        Error {
+            status: error.status,
+            ..Error::coded(
+                format!(
+                    "{}｜本地令牌 len={} 尾={} client={}",
+                    error.message,
+                    credential.refresh_token.chars().count(),
+                    tail,
+                    credential.client_id
+                ),
+                "login_required",
+            )
+        }
+    })
 }
 
 /// 取一个可用凭证：未过期直接用，过期或强制刷新时交换并写回账号。

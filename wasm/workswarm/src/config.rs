@@ -38,13 +38,20 @@ pub fn fetch(_token: &str) -> Option<RemoteConfig> {
     }
     let bytes = response.bytes(256 * 1024).ok()?;
     let payload: Value = serde_json::from_slice(&bytes).ok()?;
-    let login = &payload["huaweiaccount_login"];
-    let nested = |key: &str| pick(login, key).or_else(|| pick(&payload, key));
+    // 上游把参数包在版本号下面（`v1.0`），也兼容平铺的老格式。
+    let root = match payload.get("v1.0") {
+        Some(value) if value.is_object() => value,
+        _ => &payload,
+    };
+    let login = &root["huaweiaccount_login"];
+    let gateway = &root["gateway"];
+    let nested = |key: &str| pick(login, key).or_else(|| pick(root, key));
+    let gate = |key: &str| pick(gateway, key).or_else(|| pick(root, key));
     Some(RemoteConfig {
-        base_url: pick(&payload, "base_url"),
-        models_path: pick(&payload, "models_path"),
-        quota_path: pick(&payload, "quota_path"),
-        invoke_path: pick(&payload, "invoke_path"),
+        base_url: gate("base_url"),
+        models_path: gate("models_path"),
+        quota_path: gate("quota_path"),
+        invoke_path: gate("invoke_path"),
         client_id: pick(login, "client_id"),
         exchange_url: nested("exchange_url"),
         callback_url: nested("callback_url"),

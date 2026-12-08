@@ -31,7 +31,8 @@ pub fn build() -> Value {
         "account_features": {
             "usage": true,
             "identifier": ["id"],
-            "long_lived": true
+            "long_lived": false,
+            "expiry": ["expiresAt"]
         },
         "default_models": default_models()
     })

@@ -12,6 +12,32 @@ fn bad(message: &str) -> Error {
     }
 }
 
+/// 去掉粘贴时带进来的前缀、引号和空白。
+fn clean_token(text: &str) -> String {
+    let mut value = text.trim();
+    for prefix in [
+        "refresh_token=",
+        "refresh_token:",
+        "refresh_token：",
+        "refreshToken=",
+        "refreshToken:",
+        "refreshToken：",
+        "refresh-token=",
+        "Bearer ",
+        "bearer ",
+    ] {
+        if let Some(rest) = value.strip_prefix(prefix) {
+            value = rest.trim();
+        }
+    }
+    value
+        .trim_matches('"')
+        .trim_matches('\'')
+        .trim_matches('`')
+        .trim()
+        .to_string()
+}
+
 /// 从凭据文件内容里取 refresh_token：整份 JSON 或直接一段令牌文本都认。
 fn token_from_text(content: &str) -> Option<String> {
     let content = content.trim().trim_start_matches('\u{feff}').trim();
@@ -31,13 +57,21 @@ fn token_from_text(content: &str) -> Option<String> {
             ];
             for item in candidates {
                 if let Some(text) = item.as_str().map(str::trim).filter(|text| !text.is_empty()) {
-                    return Some(text.to_string());
+                    let cleaned = clean_token(text);
+                    if !cleaned.is_empty() {
+                        return Some(cleaned);
+                    }
                 }
             }
             return None;
         }
     }
-    Some(content.to_string())
+    let cleaned = clean_token(content);
+    if cleaned.is_empty() {
+        None
+    } else {
+        Some(cleaned)
+    }
 }
 
 /// 账号表单提交：`source.payload` 里取 refresh_token，换 id_token 后返回账号对象。
@@ -73,7 +107,8 @@ pub fn run(params: &Value) -> Result<Value> {
     let client_id = remote.client_id.unwrap_or_else(|| endpoints::CLIENT_ID.to_string());
     let body = format!(
         "grant_type=refresh_token&refresh_token={}&client_id={}",
-        token, client_id
+        crate::login::encode(&token),
+        crate::login::encode(&client_id)
     );
     let (id_token, rotated) = session::grant(&exchange_url, &body)?;
     let mut credential = Credential::from_secret(&Value::Null);
