@@ -11,8 +11,7 @@
     "https://agentarts.cn-southwest-2.myhuaweicloud.com",
     "https://auth.huaweicloud.com",
     "https://sts.cn-north-4.myhuaweicloud.com",
-    "https://iam.myhuaweicloud.com",
-    "https://officeace.cn-southwest-2.huaweicloud-agentarts.com"
+    "https://iam.myhuaweicloud.com"
   ],
   "account_origin": {
     "secret_field": "baseUrl",
@@ -20,7 +19,10 @@
     "host_suffix": ".officeace.cn-southwest-2.huaweicloud-agentarts.com",
     "routes": [
       { "method": "GET", "path": "/v2/models" },
-      { "method": "POST", "path": "/v2/chat/completions" }
+      { "method": "POST", "path": "/v2/chat/completions" },
+      { "method": "GET", "path": "/v1/subscription" },
+      { "method": "GET", "path": "/v1/model-token-rates" },
+      { "method": "POST", "path": "/v1/subscription/bonus/claim" }
     ]
   },
   "memory_mib": 128,

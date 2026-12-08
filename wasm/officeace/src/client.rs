@@ -1,5 +1,4 @@
-//! 静态请求用 SDK HTTP；模型的动态路径走 http::open_account（账号来源授权），
-//! 订阅 / 积分费率 / 每日奖励走 http::open_raw（固定域名，见 endpoints::SUBSCRIPTION）。
+//! 静态请求用 SDK HTTP，五条动态模型/余额/奖励路径只走 http::open_account。
 //! 调用方不能指定动态URL；签名地址按同一账号基址生成，实际目的地由宿主独立解析。
 //! 账号来源及代理由宿主核对，不会降级普通HTTP或偷偷改直连。
 
@@ -189,19 +188,15 @@ pub fn gateway_control(
     body: Option<&Value>,
     version: bool,
 ) -> Result<Value> {
-    // 订阅 / 积分费率 / 每日奖励走固定域名 officeace.cn-southwest-2....，
-    // 不是账号 baseUrl 那个 modelgw-xxxx 前缀的模型网关域名。
-    // 两者混用上游直接 403 且响应体为空，看起来像鉴权失败。
-    let url = format!("{}{path}", endpoints::SUBSCRIPTION);
+    let url = endpoints::gateway(&credential.base_url, path)?;
     let extra = if version {
         json!({ "x-subscription-type": "v2" })
     } else {
         json!({})
     };
     let headers = signed_headers(credential, method, &url, Algorithm::V11, body, extra)?;
-    let bytes = body.map(Value::to_string);
     signed_result(
-        open_raw(method, &url, headers, bytes.as_deref().map(str::as_bytes)),
+        open_account(method, path, headers, body),
         credential,
         method,
         false,
