@@ -140,7 +140,7 @@ pub fn forward(params: &Value) -> Result<()> {
 }
 
 /// 非流式回应：先把整段读完（标记连接结束），再按 content-encoding 解压。
-fn read_decoded(response: &mut http::Response, encoding: &str, limit: usize) -> Result<Vec<u8>> {
+pub(crate) fn read_decoded(response: &mut http::Response, encoding: &str, limit: usize) -> Result<Vec<u8>> {
     let mut raw = Vec::new();
     while let Some(chunk) = response.read()? {
         if raw.len().saturating_add(chunk.len()) > limit {

@@ -18,10 +18,21 @@ pub fn query() -> Result<Value> {
         None,
         crate::endpoints::REQUEST_TIMEOUT_MS,
     )?;
-    let bytes = response.bytes(1024 * 1024)?;
-    let payload: Value = serde_json::from_slice(&bytes).map_err(|_| Error {
-        status: Some(502),
-        ..Error::new("WorkSwarm 额度接口未返回有效 JSON")
+    // 请求头声明了 gzip/deflate，额度正文又比账号接口大，会被上游压过；
+    // SDK 的 bytes() 只拼分片不解压，这里按 content-encoding 先解开。
+    let encoding = response.header_values("content-encoding").join(",").to_lowercase();
+    let bytes = crate::chat::read_decoded(&mut response, &encoding, 1024 * 1024)?;
+    let payload: Value = serde_json::from_slice(&bytes).map_err(|_| {
+        let preview = String::from_utf8_lossy(&bytes);
+        let preview: String = preview.chars().take(200).collect();
+        Error {
+            status: Some(502),
+            ..Error::new(format!(
+                "WorkSwarm 额度接口未返回有效 JSON（encoding={}，{} 字节）{preview}",
+                if encoding.is_empty() { "none" } else { &encoding },
+                bytes.len()
+            ))
+        }
     })?;
     let info = &payload["info"];
     if !info.is_object() {
