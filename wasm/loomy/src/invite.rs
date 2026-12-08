@@ -61,6 +61,9 @@ pub fn status() -> Result<Value> {
         client::token_request("GET", ACTIVATION_PATH, &session, None, "邀请码状态查询")?;
     errors::ensure_success(&activation, "邀请码状态查询", &session)?;
     let mut data = activation.get("data").cloned().unwrap_or(Value::Null);
+    if !data.is_object() {
+        data = json!({});
+    }
     let list = match client::token_request(
         "GET",
         INVITATION_CODES_PATH,
@@ -77,6 +80,7 @@ pub fn status() -> Result<Value> {
     };
     if let Some(object) = data.as_object_mut() {
         object.insert("invitationCodes".to_string(), list);
+        object.insert("actions".to_string(), json!(["status", "bind", "redeem"]));
     }
     Ok(data)
 }

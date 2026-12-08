@@ -11,8 +11,8 @@
 //! 实测（2026-12-07）：`inviteCode = "HHBQMSLZK"`，`monthLimit = 20`，
 //! 邀请人得 `inviterCredits = 1000`，被邀请人得 `inviteeCredits = 500`。
 //!
-//! 上游**没有**「我填了谁的码」的查询，也**没有**登录后补填的接口 ——
-//! 邀请码是注册那一刻填的。所以 `activated` / `appliedInvitationCode` 只能给空值，
+//! 上游邀请码注册链路有问题：通过邀请链接注册时邀请码不生效，注册完也查不到
+//! 自己填过谁的码。所以 `activated` / `appliedInvitationCode` 只能给空值，
 //! `bind` 直接说明这条路走不通，别让界面以为能补填。
 
 use crate::endpoints;
@@ -43,6 +43,7 @@ pub fn status() -> Result<Value> {
         }));
     }
     Ok(json!({
+        "actions": ["status"],
         "activated": false,
         "appliedInvitationCode": "",
         "invitationCodes": own,
@@ -60,7 +61,7 @@ pub fn bind(code: &str) -> Result<Value> {
     let _ = code.trim();
     Err(Error::http(
         400,
-        "KroWork 的邀请码只在注册账号时填写，登录后没有补填的接口；这里放的是你自己的邀请码，给别人注册时用",
+        "KroWork 的邀请码注册链路有问题：通过邀请链接注册时邀请码不生效，注册完也查不到填过谁的码，没有补填接口；这里放的是你自己的邀请码，给别人注册时用",
     )
     .with_code("unsupported"))
 }
