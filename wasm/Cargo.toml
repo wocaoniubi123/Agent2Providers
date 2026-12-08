@@ -39,6 +39,7 @@ members = [
     "zcode-intl",
     "cline-free",
     "cline-pass",
+    "workswarm",
 ]
 
 [profile.release]

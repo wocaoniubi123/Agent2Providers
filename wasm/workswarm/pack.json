@@ -1,0 +1,22 @@
+{
+  "id": "agent2api-wasm-workswarm",
+  "name": "WorkSwarm",
+  "description": "接入 openJiuwen WorkSwarm 桌面端的免费模型（aigw.openjiuwen.com）：粘贴桌面登录 refresh_token，支持对话、模型目录、每日额度查询与 id_token 自动续期。",
+  "version": "0.1.0",
+  "protocol": 1,
+  "license": "AGPL-3.0-only",
+  "provider_category": "agent",
+  "providers": [
+    {
+      "id": "workswarm",
+      "label": "WorkSwarm 免费模型",
+      "order": 1,
+      "default_enabled": true
+    }
+  ],
+  "entry": {
+    "wasm32-unknown-unknown": "workswarm.wasm"
+  },
+  "icons": "assets",
+  "homepage": "https://github.com/openJiuwen-ai/jiuwenswarm"
+}
