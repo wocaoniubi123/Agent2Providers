@@ -96,7 +96,7 @@ fn metadata() -> Value {
             "sse_strip_newline_chunks": false,
             "anonymous_default_session": false,
             "system_proxy_when_unset": false,
-            "refresh_uses_account": false,
+            "refresh_uses_account": true,
             "supports_default_model": false,
             "env_credentials": false
         },
