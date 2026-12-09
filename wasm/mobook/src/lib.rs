@@ -1182,7 +1182,9 @@ fn usage_query() -> Result<Value> {
     for item in &batches {
         let grant = item["grant"].as_i64().unwrap_or(0);
         let remain = grant.saturating_sub(unspent).max(0);
-        unspent = unspent.saturating_sub(grant);
+        // 扣完这一批后已消耗量不能为负：否则下一批的 remain 会算成 grant + 多出来的量
+        // （实测会显示「剩 10281 / 10000」）。
+        unspent = unspent.saturating_sub(grant).max(0);
         if remain <= 0 {
             continue;
         }
