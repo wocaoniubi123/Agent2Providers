@@ -179,6 +179,9 @@ pub fn query() -> Result<Value> {
         "available": remaining,
         "total": granted,
         "used": granted.saturating_sub(remaining),
+        // 宿主靠顶层 unit 判断「这些读数能不能合并成一个金额」；缺了它，7 天内到期
+        // 徽章只能退化成「N 份」而不是积分数（同仓其他插件的 usage 顶层都写了这一条）。
+        "unit": "积分",
         "credits": credits,
         "updated_at": now,
     });
