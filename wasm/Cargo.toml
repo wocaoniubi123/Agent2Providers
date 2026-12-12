@@ -31,6 +31,7 @@ members = [
     "qwenwork-intl",
     "raccoon",
     "trae",
+    "trae-intl",
     "workbuddy",
     "workbuddy-intl",
     "loomy",
