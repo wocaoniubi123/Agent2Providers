@@ -9,6 +9,7 @@ members = [
     "atomcode",
     "autoclaw",
     "autoclaw-intl",
+    "bohrium",
     "catpaw",
     "codearts",
     "commandcode",

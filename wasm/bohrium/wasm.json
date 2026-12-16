@@ -1,0 +1,31 @@
+{
+  "abi": 1,
+  "verified": false,
+  "requires": [
+    "http.v1",
+    "http.timeout.v1",
+    "resources.v1",
+    "resources.fetch-public.v1",
+    "images.v1",
+    "accounts.cas.v1",
+    "accounts.identity.v1",
+    "clock.v1",
+    "random.v1",
+    "state.v1",
+    "catalog.v1",
+    "chat.stream.v1",
+    "login.forms.v1",
+    "login.callback.v1",
+    "settings.v1",
+    "settings.schema.v1",
+    "checkin.rolling.v1",
+    "errors.v1"
+  ],
+  "origins": [
+    "https://www.bohrium.com",
+    "https://club.bohrium.com",
+    "https://sb-cloud.dp.tech"
+  ],
+  "memory_mib": 128,
+  "concurrency": 4
+}

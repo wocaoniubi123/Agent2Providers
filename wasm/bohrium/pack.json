@@ -1,0 +1,13 @@
+{
+  "id": "agent2api-wasm-bohrium",
+  "name": "玻尔·科学空间",
+  "description": "接入玻尔·科学空间（Bohrium）：官方网页登录/令牌导入，流式对话、图片生成、模型目录与倍率，以及光子余额查询。",
+  "version": "0.1.39",
+  "protocol": 1,
+  "providers": [
+    { "id": "bohrium", "label": "玻尔·科学空间", "order": 220, "default_enabled": true }
+  ],
+  "entry": { "wasm32-unknown-unknown": "bohrium.wasm" },
+  "icons": "assets",
+  "homepage": "https://github.com/wocaoniubi123/agent2api-bohrium"
+}
