@@ -839,9 +839,26 @@ impl DesktopBilling {
             Some(&json!({ "model": model })),
         )?;
         let status = response.status;
-        let value = response.json().unwrap_or(Value::Null);
+        // Response::json() 在非 2xx 时直接返回错误、不解析正文；这里先读原始字节自行解析，
+        // 才能拿到上游错误体里的 message（例如 account is not active）。
+        let bytes = response.bytes(1024 * 1024).unwrap_or_default();
+        let value: Value = serde_json::from_slice(&bytes).unwrap_or(Value::Null);
         if status != 200 || value["allowed"].as_bool() != Some(true) {
-            return Err(Error::http(403, "玻尔桌面客户端计费预检未通过").with_code("billing_preflight_rejected"));
+            let detail = value["error"]["message"].as_str()
+                .or_else(|| value["error"]["msg"].as_str())
+                .or_else(|| value["message"].as_str())
+                .unwrap_or("")
+                .trim()
+                .to_string();
+            let message = if detail.is_empty() {
+                format!("玻尔桌面客户端计费预检未通过（{status}）")
+            } else {
+                format!("玻尔桌面客户端计费预检未通过（{status}）：{}", limit_text(detail, 300))
+            };
+            let error_status = if (400..600).contains(&status) { status } else { 403 };
+            let mut error = Error::http(error_status, message).with_code("billing_preflight_rejected");
+            error.upstream_code = value["error"]["code"].as_i64().or_else(|| value["code"].as_i64());
+            return Err(error);
         }
         Ok(())
     }
@@ -914,6 +931,73 @@ fn forward(params: &Value) -> Result<()> {
         finish_result?;
     }
     stream_result
+}
+
+/// 上游错误分类：宿主 `ErrorClass` 是封闭枚举，只接受
+/// `quota_limited` / `token_expired` / `content_blocked` / `fatal`。
+fn classify_upstream(params: &Value) -> Value {
+    let status = params["status"]
+        .as_u64()
+        .filter(|status| (400..600).contains(status))
+        .unwrap_or(502) as u16;
+    let body = match &params["body"] {
+        Value::String(text) => serde_json::from_str::<Value>(text).unwrap_or(Value::Null),
+        other => other.clone(),
+    };
+    let nested = body.get("error").filter(|value| value.is_object());
+    let detail = nested
+        .and_then(|error| error["message"].as_str().or_else(|| error["msg"].as_str()))
+        .or_else(|| body["message"].as_str())
+        .or_else(|| body["msg"].as_str())
+        .unwrap_or("")
+        .trim()
+        .to_string();
+    let upstream_code = nested
+        .and_then(|error| error["code"].as_i64())
+        .or_else(|| body["code"].as_i64())
+        .or_else(|| body["upstreamCode"].as_i64());
+    let lower = detail.to_lowercase();
+    let message = if detail.is_empty() {
+        format!("玻尔上游返回 {status}")
+    } else {
+        format!("玻尔上游返回 {status}：{}", limit_text(detail, 400))
+    };
+    if status == 401
+        || lower.contains("unauthorized")
+        || lower.contains("token expired")
+        || lower.contains("invalid token")
+        || lower.contains("login required")
+    {
+        return json!({ "kind": "token_expired", "message": message });
+    }
+    if status == 402
+        || status == 429
+        || lower.contains("rate limit")
+        || lower.contains("too many requests")
+        || lower.contains("quota")
+        || lower.contains("account is not active")
+        || lower.contains("account is disabled")
+        || lower.contains("account is banned")
+    {
+        return json!({
+            "kind": "quota_limited",
+            "status": status,
+            "message": message,
+            "upstream_code": upstream_code,
+            "reset_at": Value::Null
+        });
+    }
+    if (status == 400 || status == 403)
+        && (lower.contains("content") || lower.contains("safety") || lower.contains("policy"))
+    {
+        return json!({
+            "kind": "content_blocked",
+            "status": status,
+            "message": message,
+            "upstream_code": upstream_code
+        });
+    }
+    json!({ "kind": "fatal", "status": status, "message": message, "upstream_code": upstream_code })
 }
 
 // ───────────────────────── 额度 ─────────────────────────
@@ -1401,7 +1485,7 @@ fn handle(method: &str, params: Value) -> Result<Value> {
             Ok(Value::Null)
         }
         "is_error_response" => Ok(json!(params["status"].as_u64().unwrap_or(502) >= 400)),
-        "classify" => Ok(json!({ "kind": "upstream", "retryable": false })),
+        "classify" => Ok(classify_upstream(&params)),
         "error.policy" => Ok(json!({ "stop": false })),
         "retry.decision" => Ok(json!({ "action": "default" })),
         "retry_advice" => Ok(Value::Null),
