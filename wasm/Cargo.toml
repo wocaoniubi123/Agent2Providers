@@ -44,6 +44,7 @@ members = [
     "cline-pass",
     "workswarm",
     "intern-inkstone",
+    "havos",
 ]
 
 [profile.release]

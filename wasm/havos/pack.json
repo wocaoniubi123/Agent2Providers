@@ -1,0 +1,13 @@
+{
+  "id": "agent2api-wasm-havos",
+  "name": "Havos",
+  "description": "Havos 桌面端（AI 员工）接入：账号密码登录 / 手机号注册 / 凭据导入，模型目录、OpenAI 兼容流式对话与积分余额。",
+  "version": "0.1.0",
+  "protocol": 1,
+  "license": "AGPL-3.0-only",
+  "providers": [
+    { "id": "havos", "label": "Havos", "order": 28, "default_enabled": false }
+  ],
+  "entry": { "wasm32-unknown-unknown": "havos.wasm" },
+  "icons": "assets"
+}
