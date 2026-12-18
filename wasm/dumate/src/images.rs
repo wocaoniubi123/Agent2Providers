@@ -183,7 +183,7 @@ pub fn generate(params: &Value) -> Result<Value> {
     let token = util::text(&current.secret, &["appToken"]);
     current.unchanged()?;
     let protected = current.protected();
-    let submitted = network::gateway("POST", endpoints::IMAGE, &token, Some(&body), &protected)
+    let submitted = network::gateway("POST", endpoints::IMAGE, &token, &current.secret, Some(&body), &protected)
         .map_err(|error| {
             if matches!(
                 error.code.as_deref(),
@@ -212,7 +212,7 @@ pub fn generate(params: &Value) -> Result<Value> {
     let deadline = util::now()? + 120_000;
     while util::now()? < deadline {
         current.unchanged()?;
-        let value = network::gateway("GET", &path, &token, None, &protected)
+        let value = network::gateway("GET", &path, &token, &current.secret, None, &protected)
             .map_err(|_| uncertain(Some(&id)))?;
         current.unchanged()?;
         if let Some(urls) = urls(&value)? {

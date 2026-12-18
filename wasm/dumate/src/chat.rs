@@ -22,7 +22,7 @@ pub fn forward(params: Value) -> Result<()> {
         let response = http::open_timeout(
             "POST",
             &format!("{}{}", endpoints::GATEWAY, request.path),
-            network::gateway_headers(&token_value, request.qianfan),
+            network::gateway_headers(&token_value, &current.secret, request.qianfan)?,
             Some(&request.body),
             600_000,
         )?;

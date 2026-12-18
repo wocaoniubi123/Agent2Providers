@@ -14,14 +14,33 @@ pub fn web_headers(cookie: &Cookies, origin: &str) -> Value {
     headers
 }
 
-pub fn gateway_headers(token: &str, tools: bool) -> Value {
-    let mut headers = json!({ "Authorization": format!("Bearer {token}"),
-        "Content-Type": "application/json", "Accept": "text/event-stream",
-        "X-Dumate-Client-Type": "web", "X-Dumate-Account-Id": "global" });
+/// 网关请求指纹：按 DuMate 1.0.102 桌面端真实发出的对话请求补全
+/// （Authorization / Baggage / Traceparent / User-Agent / X-Appbuilder-Dumate-Account-Id /
+/// 真实 uid 的 X-Dumate-Account-Id / X-Dumate-Device-Id / X-Dumate-Prd-Source / X-Dumate-Request-Id）。
+pub fn gateway_headers(token: &str, secret: &Value, tools: bool) -> Result<Value> {
+    let uid = crate::util::identifier(&secret["uid"]).ok_or_else(errors::identity)?;
+    let device = crate::account::device_id(secret)?;
+    let request_id = crate::util::request_id(&uid);
+    let trace = crate::util::digest(&format!("trace|{request_id}"));
+    let trace_id = trace.get(..32).unwrap_or("");
+    let span_id = trace.get(32..48).unwrap_or("");
+    let mut headers = json!({
+        "Authorization": format!("Bearer {token}"),
+        "Content-Type": "application/json",
+        "Accept": "text/event-stream",
+        "User-Agent": "Go-http-client/1.1 ai-sdk/provider-utils/3.0.20 runtime/bun/1.4.5 DumateApp/1.0.102.652",
+        "Traceparent": format!("00-{trace_id}-{span_id}-01"),
+        "Baggage": format!("dumate.request_id={request_id},user.id={uid},dumate.uid={uid},dumate.device_id={device}"),
+        "X-Appbuilder-Dumate-Account-Id": uid,
+        "X-Dumate-Account-Id": uid,
+        "X-Dumate-Device-Id": device,
+        "X-Dumate-Prd-Source": "personal",
+        "X-Dumate-Request-Id": request_id,
+    });
     if tools {
         headers["X-Appbuilder-From"] = json!("openclaw");
     }
-    headers
+    Ok(headers)
 }
 
 struct RawResponse {
@@ -186,10 +205,11 @@ pub fn gateway(
     method: &str,
     path: &str,
     token: &str,
+    secret: &Value,
     body: Option<&Value>,
     protected: &[String],
 ) -> Result<Value> {
-    let mut headers = gateway_headers(token, true);
+    let mut headers = gateway_headers(token, secret, true)?;
     headers["Accept"] = json!("application/json");
     let response = http::open_timeout(
         method,

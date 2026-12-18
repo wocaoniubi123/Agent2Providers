@@ -28,7 +28,7 @@ sdk::export_provider!(handle);
 fn metadata() -> Value {
     use sdk::error_rules::{attach, class};
     let meta = json!({ "id": endpoints::PROVIDER, "label": "百度搭子 DuMate", "order": 34,
-        "capabilities": { "chat": true, "stateful": false, "refresh": true, "model_refresh": false,
+        "capabilities": { "chat": true, "stateful": false, "refresh": true, "model_refresh": true,
             "usage": true, "checkin": true, "claims": true, "web_login": true,
             "refresh_uses_account": true, "supports_default_model": false,
             "env_credentials": false, "anonymous_default_session": false,
@@ -102,8 +102,8 @@ fn handle(method: &str, params: Value) -> Result<Value> {
                 .unwrap_or_else(|| account::current().map(|account| account.secret))?;
             Ok(json!(token::expiring_within(&secret, sdk::expiring_lead(&params, 0))))
         }
-        "models.list" => models::list(),
-        "models.refresh" => models::refresh(),
+        "models.list" => models::list(&params),
+        "models.refresh" => models::refresh(&params),
         "usage.query" => usage::query(),
         "checkin.claim" => checkin::claim_desktop(),
         "claim.status" => activities::preview(),

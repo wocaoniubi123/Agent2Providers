@@ -14,5 +14,6 @@ pub const BONUS: &str = "/api/dumate/points/loginBonus";
 pub const TASKS: &str = "/api/dumate/activity/growth-plan/tasks";
 pub const DRAW_STATUS: &str = "/api/dumate/activity/growth-plan/draw/status";
 pub const CHAT: &str = "/gateway/apis/v1/chat/completions";
+pub const MODELS: &str = "/gateway/apis/v1/models";
 pub const QIANFAN_CHAT: &str = "/gateway/v2/chat/completions";
 pub const IMAGE: &str = "/gateway/v2/tools/dumate/image_generate_v3/async";

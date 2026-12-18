@@ -1,4 +1,6 @@
-use agent2api_wasm_sdk::{self as sdk, Error, Result, Value};
+use std::sync::atomic::{AtomicU64, Ordering};
+
+use agent2api_wasm_sdk::{self as sdk, json, Error, Result, Value};
 use sha2::{Digest, Sha256};
 
 pub fn now() -> Result<i64> {
@@ -80,4 +82,26 @@ pub fn safe_text(text: &str, protected: &[String], limit: usize) -> String {
         .filter(|character| !character.is_control())
         .take(limit)
         .collect()
+}
+
+static REQUEST_SEQUENCE: AtomicU64 = AtomicU64::new(0);
+
+/// 生成一个 UUID 形状的请求标识（X-Dumate-Request-Id 用）：
+/// 账号 + 时间 + 进程内序号 + 宿主随机字节做 SHA-256，取前 32 位 hex 排成 8-4-4-4-12。
+pub fn request_id(seed: &str) -> String {
+    let random = sdk::host("random.bytes", json!({ "length": 16 }))
+        .ok()
+        .and_then(|value| value.as_str().map(str::to_string))
+        .unwrap_or_default();
+    let sequence = REQUEST_SEQUENCE.fetch_add(1, Ordering::Relaxed);
+    let digest = digest(&format!("{seed}|{}|{sequence}|{random}", sdk::now()));
+    let bytes = digest.as_bytes();
+    format!(
+        "{}-{}-{}-{}-{}",
+        String::from_utf8_lossy(&bytes[0..8]),
+        String::from_utf8_lossy(&bytes[8..12]),
+        String::from_utf8_lossy(&bytes[12..16]),
+        String::from_utf8_lossy(&bytes[16..20]),
+        String::from_utf8_lossy(&bytes[20..32])
+    )
 }
