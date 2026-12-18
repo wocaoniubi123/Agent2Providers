@@ -1,0 +1,21 @@
+{
+  "id": "agent2api-wasm-intern-inkstone",
+  "name": "书生·端砚 客户端通道",
+  "description": "接入书生·端砚（Intern InkStone）桌面客户端协议通道：支持手机号验证码 / uaa-token 登录，流式对话（深度思考、工具调用、图片输入）、客户端模型目录与墨点额度查询；登录前校验手机号是否已注册，并在 uaa-token 临近过期时提示重新登录。",
+  "version": "0.4.4",
+  "protocol": 1,
+  "provider_category": "agent",
+  "license": "AGPL-3.0-only",
+  "providers": [
+    {
+      "id": "intern-inkstone-api",
+      "label": "书生·端砚（客户端通道）",
+      "order": 110,
+      "default_enabled": true
+    }
+  ],
+  "entry": {
+    "wasm32-unknown-unknown": "intern_inkstone.wasm"
+  },
+  "icons": "assets"
+}

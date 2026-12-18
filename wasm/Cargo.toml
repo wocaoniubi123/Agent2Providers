@@ -43,6 +43,7 @@ members = [
     "cline-free",
     "cline-pass",
     "workswarm",
+    "intern-inkstone",
 ]
 
 [profile.release]
