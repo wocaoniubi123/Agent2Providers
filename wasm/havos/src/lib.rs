@@ -5,6 +5,7 @@
 mod account;
 mod catalog;
 mod chat;
+mod checkin;
 mod credentials;
 mod endpoints;
 mod login;
@@ -24,7 +25,7 @@ fn metadata() -> Value {
         "order": 28,
         "capabilities": {
             "chat": true, "stateful": false, "refresh": true, "model_refresh": true,
-            "usage": true, "checkin": false, "claims": false,
+            "usage": true, "checkin": true, "claims": false,
             "web_login": false,
             "sse_model_rewrite": false, "sse_strip_newline_chunks": false,
             "anonymous_default_session": false, "env_credentials": false,
@@ -32,6 +33,13 @@ fn metadata() -> Value {
             "supports_default_model": false
         },
         "login_methods": [],
+        "checkin": {
+            "description": "Havos 签到盲盒：每日抽一张卡并自动回收换积分",
+            "daily": true,
+            "modes": ["checkin"],
+            "onboarding": false,
+            "growth": false
+        },
         "account_features": {
             "usage": true,
             "identifier": ["uid"],
@@ -66,6 +74,7 @@ fn handle(method: &str, mut params: Value) -> Result<Value> {
         "models.list" => catalog::list(&params),
         "models.refresh" => catalog::refresh(&params),
         "usage.query" => usage::query(),
+        "checkin.claim" => checkin::claim(),
         "conversation" | "chat" => {
             chat::forward(&mut params)?;
             Ok(Value::Null)

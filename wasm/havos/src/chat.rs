@@ -4,11 +4,17 @@ use agent2api_wasm_sdk::{self as sdk, http, json, sse::SseDecoder, Error, Result
 
 use crate::{credentials, endpoints};
 
+const REASONING_COALESCE_CHARS: usize = 20;
+
 #[derive(Default)]
 struct Output {
     started: bool,
     complete: bool,
     meaningful: bool,
+    /// 累积中的 reasoning 碎片
+    reasoning: String,
+    /// 本批 reasoning 的首帧模板（保留 id/model/created/choices[0] 结构）
+    reasoning_tpl: Option<Value>,
 }
 
 impl Output {
@@ -20,11 +26,36 @@ impl Output {
         Ok(())
     }
 
+    /// 把累积的 reasoning 碎片合成一帧发出去（与网关内置上游的 ReasoningCoalescer 同口径）。
+    fn flush_reasoning(&mut self) -> Result<()> {
+        if self.reasoning.is_empty() {
+            return Ok(());
+        }
+        let Some(mut frame) = self.reasoning_tpl.take() else {
+            self.reasoning.clear();
+            return Ok(());
+        };
+        let text = std::mem::take(&mut self.reasoning);
+        let mut delta = json!({ "reasoning_content": text });
+        if let Some(role) = frame["choices"][0]["delta"].get("role").filter(|v| !v.is_null()) {
+            delta["role"] = role.clone();
+        }
+        frame["choices"][0]["delta"] = delta;
+        if let Some(object) = frame.as_object_mut() {
+            object.remove("usage");
+        }
+        self.start()?;
+        let bytes = format!("data: {}\n\n", frame).into_bytes();
+        sdk::stream_bytes(&bytes)?;
+        Ok(())
+    }
+
     fn event(&mut self, data: &str) -> Result<()> {
         if self.complete {
             return Ok(());
         }
         if data.trim() == "[DONE]" {
+            self.flush_reasoning()?;
             self.start()?;
             sdk::stream_bytes(b"data: [DONE]\n\n")?;
             self.complete = true;
@@ -40,6 +71,33 @@ impl Output {
                     .to_string();
                 return Err(Error::http(502, message).with_code("havos_upstream_error"));
             }
+            let pure_reasoning = match value["choices"].as_array() {
+                Some(choices) if choices.len() == 1 => {
+                    let choice = &choices[0];
+                    let delta = &choice["delta"];
+                    let has_reasoning = delta["reasoning_content"].as_str().is_some_and(|t| !t.is_empty());
+                    let no_other = delta["content"].as_str().is_none_or(|t| t.is_empty())
+                        && delta.get("tool_calls").is_none_or(|v| v.is_null() || v.as_array().is_some_and(|a| a.is_empty()))
+                        && choice["finish_reason"].is_null();
+                    has_reasoning && no_other
+                }
+                _ => false,
+            };
+            if pure_reasoning {
+                let text = value["choices"][0]["delta"]["reasoning_content"].as_str().unwrap_or("");
+                if text.is_empty() {
+                    return Ok(());
+                }
+                self.meaningful = true;
+                self.reasoning.push_str(text);
+                if self.reasoning_tpl.is_none() {
+                    self.reasoning_tpl = Some(value);
+                }
+                if self.reasoning.chars().count() >= REASONING_COALESCE_CHARS {
+                    self.flush_reasoning()?;
+                }
+                return Ok(());
+            }
             if let Some(choices) = value["choices"].as_array() {
                 for choice in choices {
                     let delta = &choice["delta"];
@@ -51,6 +109,8 @@ impl Output {
                     }
                 }
             }
+            // 其它事件（正文/工具调用/收尾/usage）：先把攒着的 reasoning 发出去，再原样转发
+            self.flush_reasoning()?;
         }
         self.start()?;
         let bytes = format!("data: {data}\n\n").into_bytes();

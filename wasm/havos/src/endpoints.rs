@@ -19,5 +19,13 @@ pub const MODELS_PATH: &str = "/api/llm/models";
 pub const CHAT_PATH: &str = "/api/llm/v1/chat/completions";
 /// 积分余额
 pub const BALANCE_PATH: &str = "/api/points/balance";
+/// 每日签到 · 盲盒抽卡的状态
+pub const CARDS_STATUS_PATH: &str = "/api/cards/status";
+/// 卡池（卡片名）
+pub const CARDS_POOL_PATH: &str = "/api/cards/pool";
+/// 每日签到：抽一张卡
+pub const CARDS_CHECKIN_PATH: &str = "/api/cards/checkin";
+/// 回收卡片换积分：{cardId, count}
+pub const CARDS_RECYCLE_PATH: &str = "/api/cards/recycle";
 
 pub const USER_AGENT: &str = "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/150.0.0.0 Safari/537.36";
