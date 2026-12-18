@@ -507,6 +507,17 @@ dependencies = [
 ]
 
 [[package]]
+name = "agent2api-wasm-wps-lingxi"
+version = "0.1.0"
+dependencies = [
+ "agent2api-wasm-sdk",
+ "base64",
+ "md-5",
+ "serde_json",
+ "sha1",
+]
+
+[[package]]
 name = "agent2api-wasm-zcode"
 version = "0.1.8"
 dependencies = [

@@ -1,0 +1,25 @@
+{
+  "abi": 1,
+  "verified": false,
+  "requires": [
+    "http.v1",
+    "http.timeout.v1",
+    "accounts.cas.v1",
+    "accounts.identity.v1",
+    "clock.v1",
+    "random.v1",
+    "catalog.v1",
+    "catalog.accounts.v1",
+    "errors.v1",
+    "login.forms.v1",
+    "state.v1",
+    "chat.stream.v1",
+    "request.context.v1"
+  ],
+  "origins": [
+    "https://lingxi.wps.cn",
+    "https://account.wps.cn"
+  ],
+  "memory_mib": 128,
+  "concurrency": 4
+}

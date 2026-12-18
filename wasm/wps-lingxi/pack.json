@@ -1,0 +1,14 @@
+{
+  "id": "agent2api-wasm-wps-lingxi",
+  "name": "WPS 灵犀",
+  "description": "WPS 灵犀（Lingxi）接入：网页登录（内嵌窗口抓 cookie）、凭据导入、动态模型目录与倍率、上下文与思考档位、流式对话。",
+  "version": "0.1.0",
+  "protocol": 1,
+  "license": "AGPL-3.0-only",
+  "providers": [
+    { "id": "wps-lingxi", "label": "WPS 灵犀", "order": 27, "default_enabled": false }
+  ],
+  "entry": { "wasm32-unknown-unknown": "wps-lingxi.wasm" },
+  "icons": "assets",
+  "homepage": "https://github.com/ProvidersPlugin/Agent2Providers"
+}
