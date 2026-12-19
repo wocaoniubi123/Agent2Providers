@@ -12,6 +12,8 @@ use base64::{engine::general_purpose::URL_SAFE_NO_PAD, Engine as _};
 use sha2::{Digest, Sha256};
 
 mod reasoning_replay;
+mod upstream_error;
+mod growth_actions;
 
 /// 官方生产网关。自定义地址留空时用它。
 const DEFAULT_BASE: &str = "https://api-gateway.shuwenda.com";
@@ -303,43 +305,69 @@ fn gateway_message(value: &Value, fallback: &str) -> String {
 fn classify_upstream(status: u16, body: &Value) -> Value {
     let body = body
         .as_str()
-        .and_then(|text| serde_json::from_str::<Value>(text).ok())
+        .and_then(upstream_error::parse_payload)
         .unwrap_or_else(|| body.clone());
+    let nested_message = upstream_error::specific_message(&body).unwrap_or_default();
+    let details = body
+        .get("error")
+        .and_then(|error| error.get("details"))
+        .or_else(|| body.get("details"));
+    let gateway_code = details
+        .and_then(|value| value.get("gateway_error_code"))
+        .and_then(|value| {
+            value
+                .as_i64()
+                .or_else(|| value.as_str().and_then(|text| text.trim().parse().ok()))
+        });
+    let gateway_type = details
+        .and_then(|value| value.get("gateway_error_type"))
+        .and_then(Value::as_str)
+        .unwrap_or("");
     let detail = gateway_message(&body, "");
-    let lower = detail.to_lowercase();
+    let combined = format!("{detail} {nested_message} {gateway_type}").to_lowercase();
     let code = body["code"]
         .as_i64()
         .or_else(|| body["code"].as_str().and_then(|text| text.parse().ok()));
-    let kind = if status == 401
-        || lower.contains("未登录")
-        || lower.contains("登录态")
-        || detail.contains("令牌")
+    let kind = if gateway_code == Some(1003)
+        || combined.contains("insufficient_balance")
+        || combined.contains("额度不足")
+        || combined.contains("余额不足")
+        || combined.contains("墨滴不足")
+        || combined.contains("quota_exhausted")
+    {
+        "quota_limited"
+    } else if status == 401
+        || combined.contains("未登录")
+        || combined.contains("登录态")
+        || combined.contains("令牌")
     {
         "token_expired"
     } else if status == 402
         || status == 429
-        || lower.contains("rate limit")
-        || detail.contains("频繁")
-        || detail.contains("限流")
-        || detail.contains("墨滴不足")
-        || detail.contains("余额不足")
-        || detail.contains("额度不足")
+        || combined.contains("rate limit")
+        || combined.contains("频繁")
+        || combined.contains("限流")
     {
         "quota_limited"
     } else if (status == 400 || status == 403)
-        && (detail.contains("内容") || lower.contains("content"))
+        && (combined.contains("内容") || combined.contains("content"))
     {
         "content_blocked"
     } else {
         "fatal"
     };
-    let summary = if detail.is_empty() {
+    let display = if nested_message.is_empty() {
+        detail.clone()
+    } else {
+        nested_message
+    };
+    let summary = if display.is_empty() {
         format!("墨宝返回 {status}")
     } else {
-        format!("墨宝返回 {status}：{detail}")
+        format!("墨宝返回 {status}：{display}")
     };
     json!({ "kind": kind, "status": status, "message": summary,
-        "upstream_code": code, "reset_at": Value::Null })
+        "upstream_code": code.or(gateway_code), "reset_at": Value::Null })
 }
 
 fn checkin_stat(resp: &Value) -> (i64, i64) {
@@ -348,6 +376,21 @@ fn checkin_stat(resp: &Value) -> (i64, i64) {
         stat["checkinDays"].as_i64().unwrap_or(0),
         stat["totalPoints"].as_i64().unwrap_or(0),
     )
+}
+
+fn account_points(token: &str, app: i64, user: i64) -> Option<i64> {
+    let response = gateway_signed(
+        token,
+        "/point/getUserPointAccount",
+        &json!({ "accountType": "10", "userId": user }),
+        user,
+        app,
+    )
+    .ok()?;
+    if gateway_code(&response) != 0 {
+        return None;
+    }
+    response["data"]["pointAmount"].as_i64()
 }
 
 fn beijing_day_key(now_ms: i64) -> String {
@@ -693,6 +736,259 @@ fn growth_task(payload: &Value) -> Result<Value> {
     }))
 }
 
+fn fetch_task_list(token: &str, app: i64, user: i64) -> Result<Vec<Value>> {
+    let response = gateway_signed(
+        token,
+        TASK_LIST_PATH,
+        &json!({ "userId": user, "appVersion": "0.5.13" }),
+        user,
+        app,
+    )?;
+    if gateway_code(&response) != 0 {
+        return Err(Error::http(
+            502,
+            gateway_message(&response, "查询墨宝成长任务失败"),
+        )
+        .with_code("growth_query_failed"));
+    }
+    Ok(response["data"].as_array().cloned().unwrap_or_default())
+}
+
+fn task_item<'a>(items: &'a [Value], activity_id: i64) -> Option<&'a Value> {
+    items.iter().find(|item| {
+        let activity = &item["activity"];
+        activity["activityId"].as_i64() == Some(activity_id)
+            || activity["activityId"]
+                .as_str()
+                .and_then(|value| value.trim().parse::<i64>().ok())
+                == Some(activity_id)
+    })
+}
+
+fn onboarding_status() -> Result<Value> {
+    let record = sdk::account()?;
+    let token = session_token(&record["secret"])?;
+    let (app, user, _, _) = token_ids(&token);
+    if user <= 0 {
+        return Err(Error::http(401, "令牌里没有用户标识，请重新登录墨宝"));
+    }
+    let items = fetch_task_list(&token, app, user)?;
+    let bot_ready = bot_of(&token, user, app)
+        .is_some_and(|(_, _, status)| status == "ready");
+    let mut tasks = Vec::new();
+    let mut total = 0i64;
+    let mut earned = 0i64;
+    let mut unclaimed = 0i64;
+    for (activity_id, fallback_title) in GROWTH_TASK_IDS {
+        let item = task_item(&items, *activity_id);
+        let activity = item.map(|value| &value["activity"]);
+        let record = item.map(|value| &value["userTaskRecord"]);
+        let status = record
+            .and_then(|value| value["status"].as_i64())
+            .unwrap_or(0);
+        let ext = record.map(|value| &value["ext"]);
+        let points = ext
+            .and_then(|value| value["point"].as_i64())
+            .or_else(|| item.and_then(|value| value["activityRule"]["benefit"]["point"].as_i64()))
+            .unwrap_or(0);
+        let title = activity
+            .and_then(|value| value["activityName"].as_str())
+            .map(str::trim)
+            .filter(|value| !value.is_empty())
+            .unwrap_or(*fallback_title);
+        let done = status == 3;
+        let claimable = status == 2;
+        // 定时任务必须由 ready 机器人实际执行；账号只有 pending 机器人时标成
+        // 暂不可领取，避免一键领取反复发无效请求。
+        let blocked = growth_task_blocked(*activity_id, status, bot_ready);
+        tasks.push(json!({
+            "key": format!("mobook-{activity_id}"),
+            "title": title,
+            "group": "福利与任务",
+            "points": points,
+            "done": done,
+            "claimable": claimable,
+            "blocked": blocked,
+            "message": activity
+                .and_then(|value| value["description"].as_str())
+                .unwrap_or("需在书灵墨宝手动完成后领取")
+        }));
+        total += points;
+        if done {
+            earned += points;
+        }
+        if claimable {
+            unclaimed += 1;
+        }
+    }
+    let settled = !tasks.is_empty()
+        && tasks
+            .iter()
+            .all(|task| task["done"].as_bool() == Some(true));
+    sync_onboarding_ledger(settled, &tasks, earned, total);
+    Ok(json!({
+        "tasks": tasks,
+        "earned": earned,
+        "total": total,
+        "unclaimed": unclaimed,
+        "settled": settled
+    }))
+}
+
+fn sync_onboarding_ledger(settled: bool, tasks: &[Value], earned: i64, total: i64) {
+    if !settled {
+        let _ = sdk::host(
+            "ledger.put",
+            json!({ "kind": "onboarding", "value": Value::Null }),
+        );
+        return;
+    }
+    let previous = sdk::host("ledger.get", json!({ "kind": "onboarding" }))
+        .unwrap_or(Value::Null);
+    let at = previous["at"].as_i64().unwrap_or_else(sdk::now);
+    let _ = sdk::host(
+        "ledger.put",
+        json!({
+            "kind": "onboarding",
+            "value": {
+                "at": at,
+                "tasks": tasks,
+                "earned": earned,
+                "total": total
+            }
+        }),
+    );
+}
+
+fn growth_task_blocked(activity_id: i64, status: i64, bot_ready: bool) -> bool {
+    activity_id == 19 && status < 2 && !bot_ready
+}
+
+fn onboarding_claim() -> Result<Value> {
+    let record = sdk::account()?;
+    let token = session_token(&record["secret"])?;
+    let (app, user, _, _) = token_ids(&token);
+    if user <= 0 {
+        return Err(Error::http(401, "令牌里没有用户标识，请重新登录墨宝"));
+    }
+    let initial = fetch_task_list(&token, app, user)?;
+    let bot_ready = bot_of(&token, user, app)
+        .is_some_and(|(_, _, status)| status == "ready");
+    let has_incomplete = GROWTH_TASK_IDS
+        .iter()
+        .any(|(id, _)| {
+            let status = growth_actions::task_status(&initial, *id);
+            status < 2 && !growth_task_blocked(*id, status, bot_ready)
+        });
+    if has_incomplete && account_points(&token, app, user) == Some(0) {
+        let current = onboarding_status()?;
+        return Ok(json!({
+            "results": [],
+            "claimed": 0,
+            "failed": 0,
+            "claimedPoints": 0,
+            "message": "账户余额 0，无法完成任务",
+            "tasks": current["tasks"],
+            "earned": current["earned"],
+            "total": current["total"],
+            "unclaimed": current["unclaimed"],
+            "settled": current["settled"]
+        }));
+    }
+    let mut warnings = growth_actions::complete_pending(&token, app, user, &initial);
+    let items = growth_actions::wait_until_completed(&token, app, user);
+    if bot_ready && growth_actions::task_status(&items, 19) < 2 {
+        if let Some((id, _, status)) = bot_of(&token, user, app) {
+            warnings.push(format!("定时任务使用机器人 {id}（{status}）"));
+        }
+    }
+    let mut results = Vec::new();
+    let mut claimed = 0i64;
+    let mut failed = 0i64;
+    let mut claimed_points = 0i64;
+    for (activity_id, _) in GROWTH_TASK_IDS {
+        let Some(item) = task_item(&items, *activity_id) else {
+            continue;
+        };
+        let task = &item["userTaskRecord"];
+        if task["status"].as_i64() != Some(2) {
+            continue;
+        }
+        let task_id = task["id"].as_i64().unwrap_or(0);
+        let points = task["ext"]["point"].as_i64().unwrap_or(0);
+        let key = format!("mobook-{activity_id}");
+        if task_id <= 0 {
+            failed += 1;
+            results.push(json!({ "key": key, "ok": false, "error": "缺少 userTaskId" }));
+            continue;
+        }
+        match gateway_signed(
+            &token,
+            TASK_EARN_PATH,
+            &json!({
+                "userId": user,
+                "userTaskId": task_id,
+                "activityId": activity_id
+            }),
+            user,
+            app,
+        ) {
+            Ok(value) if gateway_code(&value) == 0 => {
+                claimed += 1;
+                claimed_points += points;
+                results.push(json!({ "key": key, "ok": true, "points": points }));
+            }
+            Ok(value) => {
+                failed += 1;
+                results.push(json!({
+                    "key": key,
+                    "ok": false,
+                    "error": gateway_message(&value, "领取墨滴失败")
+                }));
+            }
+            Err(error) => {
+                failed += 1;
+                results.push(json!({ "key": key, "ok": false, "error": error.message }));
+            }
+        }
+    }
+    let refreshed = onboarding_status()?;
+    let mut message = if claimed > 0 {
+        format!("已领取 {claimed} 项，共 {claimed_points} 墨滴")
+    } else if failed > 0 {
+        format!("领取失败 {failed} 项")
+    } else {
+        "暂无可领取的成长任务；请先手动完成并刷新进度".to_string()
+    };
+    let unfinished: Vec<String> = GROWTH_TASK_IDS
+        .iter()
+        .filter_map(|(id, title)| {
+            let state = growth_actions::task_status(&items, *id);
+            (state < 2 && !growth_task_blocked(*id, state, bot_ready))
+                .then(|| format!("{title}(状态{state})"))
+        })
+        .collect();
+    if !unfinished.is_empty() {
+        message = format!("{message}；仍未完成：{}", unfinished.join("、"));
+    }
+    let mut final_message = message;
+    if !warnings.is_empty() {
+        final_message = format!("{final_message}；{}", warnings.join("；"));
+    }
+    Ok(json!({
+        "results": results,
+        "claimed": claimed,
+        "failed": failed,
+        "claimedPoints": claimed_points,
+        "message": final_message,
+        "tasks": refreshed["tasks"],
+        "earned": refreshed["earned"],
+        "total": refreshed["total"],
+        "unclaimed": refreshed["unclaimed"],
+        "settled": refreshed["settled"]
+    }))
+}
+
 fn checkin_claim() -> Result<Value> {
     let record = sdk::account()?;
     let token = session_token(&record["secret"])?;
@@ -700,14 +996,6 @@ fn checkin_claim() -> Result<Value> {
     if user <= 0 {
         return Err(Error::http(401, "令牌里没有用户标识，请在墨宝网页重新登录后复制最新令牌"));
     }
-    let (active_done, active_message) = ensure_daily_active(&token, app, user);
-    let add_active = |base: String| -> String {
-        if active_message.is_empty() {
-            base
-        } else {
-            format!("{base}；{active_message}")
-        }
-    };
     let query = public_query(app, user, domain, org);
     let before = gateway_post(
         &token,
@@ -726,11 +1014,11 @@ fn checkin_claim() -> Result<Value> {
     if activity_id <= 0 {
         return Ok(json!({
             "outcome": "inactive",
-            "message": add_active(gateway_message(&before, "当前没有进行中的领墨滴活动")),
+            "message": gateway_message(&before, "当前没有进行中的领墨滴活动"),
             "credit": null,
             "streak": null,
-            "dailyActive": active_done,
-            "activeMessage": &active_message
+            "dailyActive": false,
+            "activeMessage": ""
         }));
     }
     let (days_before, points_before) = checkin_stat(&before);
@@ -740,48 +1028,51 @@ fn checkin_claim() -> Result<Value> {
         &query,
         &json!({ "userId": user, "activityId": activity_id }),
     )?;
-    if gateway_code(&after) != 0 {
+    let (outcome, base_message, credit, streak) = if gateway_code(&after) != 0 {
         let message = gateway_message(&after, "领取失败");
         if message.contains("已领") || message.contains("重复") || message.contains("签到过") {
-            return Ok(json!({
-                "outcome": "done",
-                "message": add_active(message),
-                "credit": null,
-                "streak": days_before,
-                "dailyActive": active_done,
-                "activeMessage": &active_message
-            }));
+            ("done", message, None, Some(days_before))
+        } else {
+            ("failed", message, None, None)
         }
-        return Ok(json!({
-            "outcome": "failed",
-            "message": add_active(message),
-            "credit": null,
-            "streak": null,
-            "dailyActive": active_done,
-            "activeMessage": &active_message
-        }));
-    }
-    let (days_after, points_after) = checkin_stat(&after);
-    let gained = points_after.saturating_sub(points_before);
-    if gained > 0 || days_after > days_before {
-        Ok(json!({
-            "outcome": "claimed",
-            "message": add_active(format!("已领 {gained} 墨滴，累计 {days_after} 天 / {points_after} 墨滴")),
-            "credit": format!("+{gained} 墨滴"),
-            "streak": days_after,
-            "dailyActive": active_done,
-            "activeMessage": &active_message
-        }))
     } else {
-        Ok(json!({
-            "outcome": "done",
-            "message": add_active(format!("今日已领，累计 {days_after} 天 / {points_after} 墨滴")),
-            "credit": null,
-            "streak": days_after,
-            "dailyActive": active_done,
-            "activeMessage": &active_message
-        }))
-    }
+        let (days_after, points_after) = checkin_stat(&after);
+        let gained = points_after.saturating_sub(points_before);
+        if gained > 0 || days_after > days_before {
+            (
+                "claimed",
+                format!("已领 {gained} 墨滴，累计 {days_after} 天 / {points_after} 墨滴"),
+                Some(format!("+{gained} 墨滴")),
+                Some(days_after),
+            )
+        } else {
+            (
+                "done",
+                format!("今日已领，累计 {days_after} 天 / {points_after} 墨滴"),
+                None,
+                Some(days_after),
+            )
+        }
+    };
+    // 先把签到墨滴领到手，再发每日活跃对话；0 墨滴账号否则连对话入账都跑不动。
+    let (active_done, active_message) = if outcome == "failed" {
+        (false, String::new())
+    } else {
+        ensure_daily_active(&token, app, user)
+    };
+    let message = if active_message.is_empty() {
+        base_message
+    } else {
+        format!("{base_message}；{active_message}")
+    };
+    Ok(json!({
+        "outcome": outcome,
+        "message": message,
+        "credit": credit,
+        "streak": streak,
+        "dailyActive": active_done,
+        "activeMessage": active_message
+    }))
 }
 
 fn text(value: &Value, keys: &[&str]) -> String {
@@ -1012,6 +1303,25 @@ fn settings_schema() -> Value {
 
 fn identity(secret: &Value) -> Result<String> {
     let key = token(secret)?;
+    let uid = secret["uid"]
+        .as_i64()
+        .or_else(|| {
+            secret["uid"]
+                .as_str()
+                .and_then(|value| value.trim().parse::<i64>().ok())
+        })
+        .or_else(|| {
+            let id = user_id_of(secret);
+            (id > 0).then_some(id)
+        })
+        .or_else(|| {
+            let id = token_ids(&key).1;
+            (id > 0).then_some(id)
+        });
+    if let Some(uid) = uid.filter(|uid| *uid > 0) {
+        let digest = Sha256::digest(format!("mobook-uid:{uid}").as_bytes());
+        return Ok(format!("mobook-claw-{}", &format!("{:x}", digest)[..16]));
+    }
     Ok(format!(
         "mobook-claw-{}",
         &format!("{:x}", Sha256::digest(key.as_bytes()))[..16]
@@ -1242,7 +1552,7 @@ fn metadata() -> Value {
             "description": "墨宝每日签到；未活跃时自动发一条墨宝对话点亮每日活跃，再领取签到墨滴",
             "modes": ["checkin"],
             "daily": true,
-            "growth": true
+            "onboarding": true
         },
         "default_models": fallback_models(),
         "settings_schema": settings_schema()
@@ -1394,7 +1704,16 @@ fn auth_methods(locale: &str) -> Value {
 fn bot_of(token: &str, uid: i64, app: i64) -> Option<(i64, String, String)> {
     let listed = gateway_signed(token, BOT_LIST_PATH, &json!({ "userId": uid }), uid, app).ok()?;
     let rows = listed["data"].as_array().or_else(|| listed.as_array())?;
-    let row = rows.iter().find(|row| row["id"].as_i64().unwrap_or(0) > 0)?;
+    // 多设备账号里可能先返回 pending 机器人；chat_service 用 pending 机器人
+    // 能返回 code=0，但不会生成回复，也不会触发定时任务等工具动作。优先选择
+    // 已就绪的机器人，只有完全没有 ready 记录时才回落到第一条有效记录。
+    let row = rows
+        .iter()
+        .find(|row| {
+            row["id"].as_i64().unwrap_or(0) > 0
+                && (row["botStatus"].as_str() == Some("ready") || row["status"].as_i64() == Some(1))
+        })
+        .or_else(|| rows.iter().find(|row| row["id"].as_i64().unwrap_or(0) > 0))?;
     let id = row["id"].as_i64()?;
     let bot_token = row["token"].as_str().unwrap_or("").trim().to_string();
     let status = row["botStatus"].as_str().unwrap_or("").trim().to_string();
@@ -1486,7 +1805,9 @@ fn forward_gateway(params: &Value, secret: &Value) -> Result<()> {
         }
         let status = attempt.status;
         let bytes = attempt.bytes(1024 * 1024).unwrap_or_default();
-        let detail = String::from_utf8_lossy(&bytes).trim().to_string();
+        let raw_detail = String::from_utf8_lossy(&bytes).trim().to_string();
+        let detail = upstream_error::specific_message_from_bytes(&bytes)
+            .unwrap_or(raw_detail);
         if !thinking_fallback
             && reasoning_replay::is_missing_reasoning_error(status, &detail)
             && reasoning_replay::strip_thinking(&mut payload)
@@ -1503,10 +1824,16 @@ fn forward_gateway(params: &Value, secret: &Value) -> Result<()> {
     };
     sdk::stream_head(200)?;
     let mut capture = reasoning_replay::StreamCapture::new();
+    let mut patcher = upstream_error::ErrorTextPatcher::new();
     while let Some(chunk) = response.read()? {
         capture.feed(&chunk);
         capture.commit();
-        sdk::stream_bytes(&chunk)?;
+        if let Some(forward) = patcher.push(&chunk) {
+            sdk::stream_bytes(&forward)?;
+        }
+    }
+    if let Some(forward) = patcher.finish() {
+        sdk::stream_bytes(&forward)?;
     }
     capture.finish();
     Ok(())
@@ -1793,6 +2120,8 @@ fn handle(method: &str, params: Value) -> Result<Value> {
         "usage.query" => usage_query(),
         "login.sms.send" => sms_send(&params),
         "login.sms.verify" => sms_verify(&params),
+        "claim.status" => onboarding_status(),
+        "claim" => onboarding_claim(),
         "checkin.claim" => checkin_claim(),
         "conversation" => {
             forward(&params)?;
@@ -1838,5 +2167,33 @@ mod growth_tests {
         assert_eq!(ids.len(), 12);
         assert!(!ids.contains(&25));
         assert!(!ids.contains(&27));
+    }
+
+    #[test]
+    fn classifier_reads_nested_balance_error() {
+        let body = json!({
+            "error": {
+                "code": "AR_AUTH_REJECTED",
+                "message": "Gateway reported a user or credential error",
+                "details": {
+                    "gateway_error_code": "1003",
+                    "gateway_error_message": "1003-额度不足请充值",
+                    "gateway_error_type": "INSUFFICIENT_BALANCE"
+                }
+            }
+        });
+        let classified = classify_upstream(502, &body);
+        assert_eq!(classified["kind"], "quota_limited");
+        assert_eq!(classified["upstream_code"], 1003);
+        assert!(classified["message"].as_str().unwrap().contains("额度不足请充值"));
+    }
+
+    #[test]
+    fn identity_stays_stable_when_token_changes() {
+        let first = json!({ "apiKey": "token-a", "uid": 96737 });
+        let second = json!({ "apiKey": "token-b", "uid": 96737 });
+        let other = json!({ "apiKey": "token-c", "uid": 98251 });
+        assert_eq!(identity(&first).unwrap(), identity(&second).unwrap());
+        assert_ne!(identity(&first).unwrap(), identity(&other).unwrap());
     }
 }
