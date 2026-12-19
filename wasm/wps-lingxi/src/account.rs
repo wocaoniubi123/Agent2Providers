@@ -9,7 +9,12 @@ pub fn identity(secret: &Value) -> Result<String> {
 }
 
 pub fn view(secret: &Value) -> Result<Value> {
-    let credentials = Credentials::parse(secret)?;
+    let mut credentials = Credentials::parse(secret)?;
+    if credentials.nickname.is_empty() && !credentials.uid.is_empty() {
+        if let Some(nickname) = crate::users::nickname(&credentials) {
+            credentials.nickname = nickname;
+        }
+    }
     let name = credentials.display_name();
     let mut public = json!({
         "name": name,
@@ -70,12 +75,18 @@ pub fn normalize(params: &Value) -> Result<Value> {
     } else {
         Value::String(raw)
     };
-    let credentials = Credentials::parse(&value)?;
+    let mut credentials = Credentials::parse(&value)?;
+    if credentials.nickname.is_empty() {
+        if let Some(nickname) = crate::users::nickname(&credentials) {
+            credentials.nickname = nickname;
+        }
+    }
     let identity = credentials.identity();
     let issued_at = if credentials.issued_at > 0 { credentials.issued_at } else { agent2api_wasm_sdk::now() };
     let secret = json!({
         "wps_sid": credentials.wps_sid,
         "uid": credentials.uid,
+        "nickname": credentials.nickname,
         "copilot_server_branch": credentials.branch,
         "issued_at": issued_at,
         "expiresAt": issued_at.saturating_add(credentials::SID_TTL_MS),
@@ -100,6 +111,7 @@ pub fn from_credentials(credentials: &Credentials) -> Value {
     let secret = json!({
         "wps_sid": credentials.wps_sid,
         "uid": credentials.uid,
+        "nickname": credentials.nickname,
         "copilot_server_branch": credentials.branch,
         "issued_at": issued_at,
         "expiresAt": issued_at.saturating_add(credentials::SID_TTL_MS),

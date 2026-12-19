@@ -55,7 +55,12 @@ pub fn callback(params: &Value) -> Result<Value> {
     if raw.is_empty() {
         return Err(Error::http(400, "登录回调缺少凭据"));
     }
-    let credentials = account::parse_credential_text(raw)?;
+    let mut credentials = account::parse_credential_text(raw)?;
+    if credentials.nickname.is_empty() {
+        if let Some(nickname) = crate::users::nickname(&credentials) {
+            credentials.nickname = nickname;
+        }
+    }
     let normalized = account::from_credentials(&credentials);
     Ok(json!({ "state": "done", "account": normalized }))
 }

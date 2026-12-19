@@ -13,6 +13,8 @@ pub struct Credentials {
     pub wps_sid: String,
     pub uid: String,
     pub branch: String,
+    /// WPS 账号目录里的昵称（用户名）；用于账号显示名「WPS <用户名>」。
+    pub nickname: String,
     /// 凭据签发时间（毫秒）；0 = 未知（旧凭据）。
     pub issued_at: i64,
 }
@@ -26,6 +28,7 @@ impl Credentials {
         let mut wps_sid = String::new();
         let mut uid = String::new();
         let mut branch = String::new();
+        let mut nickname = String::new();
         let mut issued_at = 0i64;
 
         match value {
@@ -66,6 +69,7 @@ impl Credentials {
                         }
                         "uid" | "userId" => uid = clean(text),
                         "copilot_server_branch" | "branch" => branch = clean(text),
+                        "nickname" | "nickName" | "userName" | "username" => nickname = text.trim().to_string(),
                         _ => {}
                     }
                 }
@@ -85,7 +89,7 @@ impl Credentials {
             return Err(Error::http(400, "uid 格式无效"));
         }
 
-        Ok(Self { wps_sid, uid, branch, issued_at })
+        Ok(Self { wps_sid, uid, branch, nickname, issued_at })
     }
 
     pub fn cookie_header(&self) -> String {
@@ -109,6 +113,9 @@ impl Credentials {
     }
 
     pub fn display_name(&self) -> String {
+        if !self.nickname.is_empty() {
+            return format!("WPS {}", self.nickname);
+        }
         if !self.uid.is_empty() {
             return format!("WPS 灵犀 {}", self.uid);
         }

@@ -15,6 +15,7 @@ mod rewards;
 mod sign;
 mod usage;
 mod util;
+mod users;
 
 use agent2api_wasm_sdk::{self as sdk, http, json, Error, Result, Value};
 
