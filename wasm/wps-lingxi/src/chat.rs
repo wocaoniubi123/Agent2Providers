@@ -68,6 +68,33 @@ fn last_user_text(rows: &[Value]) -> String {
     String::new()
 }
 
+/// WPS 灵犀的 tools 不接受 JSON Schema 的数组式 `type`（如 ["string","number"]、["number","null"]），
+/// 会回 HTTP 400 InvalidArgument 参数错误；出站前把数组 type 归一成单个字符串（取第一个非 null）。
+fn sanitize_schema(value: &mut Value) {
+    match value {
+        Value::Object(map) => {
+            if let Some(Value::Array(types)) = map.get("type") {
+                let chosen = types
+                    .iter()
+                    .filter_map(Value::as_str)
+                    .find(|kind| *kind != "null")
+                    .unwrap_or("string")
+                    .to_string();
+                map.insert("type".to_string(), json!(chosen));
+            }
+            for (_, child) in map.iter_mut() {
+                sanitize_schema(child);
+            }
+        }
+        Value::Array(items) => {
+            for item in items.iter_mut() {
+                sanitize_schema(item);
+            }
+        }
+        _ => {}
+    }
+}
+
 fn random_hex(len: usize) -> Result<String> {
     let value = sdk::host("random.bytes", json!({ "length": len }))?;
     use base64::Engine;
@@ -271,7 +298,9 @@ pub fn forward(params: &Value) -> Result<Value> {
         "reasoning_effort": effort,
     });
     if let Some(tools) = body.get("tools").filter(|tools| tools.as_array().is_some_and(|list| !list.is_empty())) {
-        wps_body["tools"] = tools.clone();
+        let mut sanitized = tools.clone();
+        sanitize_schema(&mut sanitized);
+        wps_body["tools"] = sanitized;
     }
     if let Some(tool_choice) = body.get("tool_choice").filter(|value| !value.is_null()) {
         wps_body["tool_choice"] = tool_choice.clone();
