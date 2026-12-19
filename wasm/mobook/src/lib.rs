@@ -4,11 +4,14 @@
 //! - 账号只保存一枚访问令牌与可选的自定义网关地址，不读取本机任何文件；
 //! - 对话走纯字节透传：上游返回什么就交给宿主什么，不在插件里重新拼装增量，
 //!   这样上游换协议、换字段都不用改插件；
+//! - 思考模式的工具续轮在旁路缓存 `reasoning_content` 并按需回填，不改动正文与 SSE 字节；
 //! - 自定义网关地址仍受 `wasm.json` 的 `origins` 白名单约束，白名单外的域名会被宿主拦下。
 
 use agent2api_wasm_sdk::{self as sdk, http, json, Error, Result, Value};
 use base64::{engine::general_purpose::URL_SAFE_NO_PAD, Engine as _};
 use sha2::{Digest, Sha256};
+
+mod reasoning_replay;
 
 /// 官方生产网关。自定义地址留空时用它。
 const DEFAULT_BASE: &str = "https://api-gateway.shuwenda.com";
@@ -24,6 +27,28 @@ const TOKEN_EXCHANGE_PATH: &str = "/organization/queryUserTokenByBotTokenV2";
 const BOT_APPLY_PATH: &str = "/organization/orgUserBotApprovedCreate";
 const CHECKIN_QUERY_PATH: &str = "/activity/getUserCheckinActivity";
 const CHECKIN_CLAIM_PATH: &str = "/activity/dailyCheckin";
+const ACTIVE_LIST_PATH: &str = "/activity/queryUserActiveList";
+const TASK_LIST_PATH: &str = "/activity/queryUserTaskList";
+const TASK_EARN_PATH: &str = "/activity/earnUserTaskPoint";
+const CHAT_SERVICE_PATH: &str = "/chat/chat_service";
+const DEFAULT_AGENT_ID: i64 = 13;
+/// 可用 API 完成、但由用户在客户端手动完成后再领奖的 12 项成长任务。
+/// 只把这份白名单里的活动 ID 挂进「福利与任务」，避免展示需要人工批注、
+/// 微信关注或知识库试用等不适合本轮自动化的任务。
+const GROWTH_TASK_IDS: &[(i64, &str)] = &[
+    (19, "设置定时任务"),
+    (15, "完成一次小红书图文笔记创作"),
+    (29, "新建录音笔记"),
+    (22, "使用审校专家3次"),
+    (28, "新建图片笔记体验AI总结"),
+    (14, "完成一次书稿审校"),
+    (16, "完成一次参考文献核查"),
+    (17, "完成一次体验文档对校技能"),
+    (18, "完成一次AI选题报告生成"),
+    (20, "桌面端墨宝对话1次"),
+    (23, "使用3个专家"),
+    (24, "使用3个技能"),
+];
 const KEY_FIELDS: &[&str] = &["credentialJson", "apiKey", "accessToken", "token", "key"];
 const BASE_FIELDS: &[&str] = &["baseUrl", "base_url"];
 
@@ -325,6 +350,349 @@ fn checkin_stat(resp: &Value) -> (i64, i64) {
     )
 }
 
+fn beijing_day_key(now_ms: i64) -> String {
+    // 北京时间固定 UTC+8；把时间换算成公历日期，避免依赖运行机器时区。
+    let days = (now_ms + 8 * 3_600_000).div_euclid(86_400_000);
+    let z = days + 719_468;
+    let era = if z >= 0 { z } else { z - 146_096 } / 146_097;
+    let doe = z - era * 146_097;
+    let yoe = (doe - doe / 1_460 + doe / 36_524 - doe / 146_096) / 365;
+    let mut year = yoe + era * 400;
+    let doy = doe - (365 * yoe + yoe / 4 - yoe / 100);
+    let mp = (5 * doy + 2) / 153;
+    let day = doy - (153 * mp + 2) / 5 + 1;
+    let month = mp + if mp < 10 { 3 } else { -9 };
+    if month <= 2 {
+        year += 1;
+    }
+    format!("{year:04}-{month:02}-{day:02}")
+}
+
+fn active_on_day(token: &str, app: i64, user: i64, day: &str) -> Result<bool> {
+    let response = gateway_signed(
+        token,
+        ACTIVE_LIST_PATH,
+        &json!({ "userId": user, "currentMonth": true }),
+        user,
+        app,
+    )?;
+    if gateway_code(&response) != 0 {
+        return Err(Error::http(
+            502,
+            gateway_message(&response, "查询每日活跃失败"),
+        ));
+    }
+    let found = response["data"]
+        .as_array()
+        .is_some_and(|rows| {
+            rows.iter().any(|row| {
+                row["activeTime"]
+                    .as_str()
+                    .is_some_and(|value| value.trim().starts_with(day))
+            })
+        });
+    Ok(found)
+}
+
+fn default_session_id(token: &str, app: i64, user: i64, bot_id: i64) -> i64 {
+    let Ok(response) = gateway_signed(
+        token,
+        "/chat/session_list_page",
+        &json!({ "offset": 0, "size": 20, "bot_id": bot_id }),
+        user,
+        app,
+    ) else {
+        return 0;
+    };
+    if gateway_code(&response) != 0 {
+        return 0;
+    }
+    response["data"]
+        .as_array()
+        .and_then(|rows| {
+            rows.iter().find_map(|row| {
+                (row["agent_id"].as_i64() == Some(DEFAULT_AGENT_ID))
+                    .then(|| row["session_id"].as_i64().filter(|id| *id > 0))
+                    .flatten()
+            })
+        })
+        .unwrap_or(0)
+}
+
+/// 每日活跃靠一次真实墨宝对话入账。先查当月活跃日期，未入账时发一条最小对话，
+/// 并短暂回读；不会在已活跃时重复发消息，避免多余墨滴消耗。
+fn ensure_daily_active(
+    token: &str,
+    app: i64,
+    user: i64,
+) -> (bool, String) {
+    let now = sdk::now();
+    let today = beijing_day_key(now);
+    match active_on_day(token, app, user, &today) {
+        Ok(true) => return (true, "每日活跃：今日已点亮".to_string()),
+        Ok(false) => {}
+        Err(error) => {
+            return (
+                false,
+                format!("每日活跃查询失败：{}", error.message),
+            );
+        }
+    }
+    let Some((bot_id, bot_token, _)) = bot_of(token, user, app) else {
+        return (false, "每日活跃未触发：没有可用机器人凭据".to_string());
+    };
+    let session_id = default_session_id(token, app, user, bot_id);
+    let text = "你好，每日活跃打卡";
+    let body = json!({
+        "session_id": session_id,
+        "options": { "thinking": 0, "networking": 1 },
+        "message": {
+            "text": text,
+            "human_input_text": text,
+            "files": [],
+            "review_revision_scope": [],
+            "corpus": []
+        },
+        "attachments": [],
+        "agent_id": DEFAULT_AGENT_ID,
+        "agent_clone_code": "",
+        "agent_code": "AI_CLAW",
+        "bot_id": bot_id,
+        "bot_token": bot_token
+    });
+    let response = match gateway_signed(token, CHAT_SERVICE_PATH, &body, user, app) {
+        Ok(value) => value,
+        Err(error) => {
+            return (
+                false,
+                format!("每日活跃对话发送失败：{}", error.message),
+            );
+        }
+    };
+    if gateway_code(&response) != 0 {
+        return (
+            false,
+            format!(
+                "每日活跃对话发送失败：{}",
+                gateway_message(&response, "发起对话失败")
+            ),
+        );
+    }
+    // 活跃记录在对话请求受理后由上游异步入账；最多等待约 12 秒。
+    for attempt in 0..8 {
+        let wait = if attempt == 0 { 1_500 } else { 1_500 };
+        let _ = sdk::sleep(wait);
+        if matches!(active_on_day(token, app, user, &today), Ok(true)) {
+            return (true, "每日活跃：对话已点亮".to_string());
+        }
+    }
+    (
+        false,
+        "每日活跃：对话已发送，平台暂未回读到活跃记录".to_string(),
+    )
+}
+
+fn growth_status() -> Result<Value> {
+    let record = sdk::account()?;
+    let token = session_token(&record["secret"])?;
+    let (app, user, _, _) = token_ids(&token);
+    if user <= 0 {
+        return Err(Error::http(401, "令牌里没有用户标识，请重新登录墨宝"));
+    }
+    let response = gateway_signed(
+        &token,
+        TASK_LIST_PATH,
+        &json!({ "userId": user, "appVersion": "0.5.13" }),
+        user,
+        app,
+    )?;
+    if gateway_code(&response) != 0 {
+        return Ok(json!({
+            "energy": Value::Null,
+            "streak": Value::Null,
+            "tasks": {
+                "tasks": [],
+                "error": gateway_message(&response, "查询墨宝成长任务失败")
+            }
+        }));
+    }
+    let source = response["data"].as_array();
+    let mut rows = Vec::new();
+    for (activity_id, fallback_title) in GROWTH_TASK_IDS {
+        let matched = source.and_then(|tasks| {
+            tasks.iter().find(|item| {
+                let activity = &item["activity"];
+                activity["activityId"].as_i64() == Some(*activity_id)
+                    || activity["activityId"]
+                        .as_str()
+                        .and_then(|value| value.trim().parse::<i64>().ok())
+                        == Some(*activity_id)
+            })
+        });
+        let Some(item) = matched else {
+            rows.push(json!({
+                "code": format!("mobook-{activity_id}"),
+                "title": fallback_title,
+                "description": "任务列表暂未返回该任务",
+                "status": "in_progress",
+                "current": 0,
+                "target": 1,
+                "locked": false,
+                "supported": true,
+                "unforgeable": true
+            }));
+            continue;
+        };
+        let activity = &item["activity"];
+        let task = &item["userTaskRecord"];
+        let status_no = task["status"].as_i64().unwrap_or(0);
+        let status = match status_no {
+            2 => "completed",
+            3 => "claimed",
+            _ => "in_progress",
+        };
+        let ext = &task["ext"];
+        let condition = &item["activityRule"]["condition"];
+        let target = ext["totalCounts"]
+            .as_i64()
+            .or_else(|| condition["totalCounts"].as_i64())
+            .filter(|value| *value > 0)
+            .unwrap_or(1);
+        let mut current = ext["finishCounts"].as_i64().unwrap_or(0);
+        if status_no == 2 && current < target {
+            current = target;
+        }
+        let title = activity["activityName"]
+            .as_str()
+            .map(str::trim)
+            .filter(|text| !text.is_empty())
+            .unwrap_or(fallback_title);
+        let description = activity["description"].as_str().unwrap_or("");
+        rows.push(json!({
+            "code": format!("mobook-{activity_id}"),
+            "title": title,
+            "description": description,
+            "status": status,
+            "current": current,
+            "target": target,
+            "locked": false,
+            "supported": true,
+            // 这些任务由用户在书灵墨宝里手动完成；插件只负责展示进度与领奖。
+            "unforgeable": true
+        }));
+    }
+    Ok(json!({
+        "energy": Value::Null,
+        "streak": Value::Null,
+        "tasks": { "tasks": rows, "error": Value::Null }
+    }))
+}
+
+fn growth_task(payload: &Value) -> Result<Value> {
+    let requested = payload["code"].as_str().unwrap_or("").trim();
+    let activity_id = requested
+        .strip_prefix("mobook-")
+        .unwrap_or(requested)
+        .parse::<i64>()
+        .ok();
+    let Some(activity_id) = activity_id.filter(|id| {
+        GROWTH_TASK_IDS.iter().any(|(known, _)| known == id)
+    }) else {
+        return Ok(json!({
+            "code": requested,
+            "outcome": "skipped",
+            "message": "未知的墨宝成长任务"
+        }));
+    };
+    let record = sdk::account()?;
+    let token = session_token(&record["secret"])?;
+    let (app, user, _, _) = token_ids(&token);
+    if user <= 0 {
+        return Err(Error::http(401, "令牌里没有用户标识，请重新登录墨宝"));
+    }
+    let list = gateway_signed(
+        &token,
+        TASK_LIST_PATH,
+        &json!({ "userId": user, "appVersion": "0.5.13" }),
+        user,
+        app,
+    )?;
+    if gateway_code(&list) != 0 {
+        return Ok(json!({
+            "code": requested,
+            "outcome": "failed",
+            "message": gateway_message(&list, "查询墨宝成长任务失败")
+        }));
+    }
+    let task = list["data"].as_array().and_then(|rows| {
+        rows.iter().find(|item| {
+            item["activity"]["activityId"].as_i64() == Some(activity_id)
+                || item["activity"]["activityId"]
+                    .as_str()
+                    .and_then(|value| value.trim().parse::<i64>().ok())
+                    == Some(activity_id)
+        })
+    });
+    let Some(item) = task else {
+        return Ok(json!({
+            "code": requested,
+            "outcome": "skipped",
+            "message": "任务已下线或不存在"
+        }));
+    };
+    let task_record = &item["userTaskRecord"];
+    let status = task_record["status"].as_i64().unwrap_or(0);
+    let points = task_record["ext"]["point"].as_i64().unwrap_or(0);
+    if status == 3 {
+        return Ok(json!({
+            "code": requested,
+            "outcome": "already",
+            "message": "奖励已领取",
+            "credit": 0
+        }));
+    }
+    if status != 2 {
+        return Ok(json!({
+            "code": requested,
+            "outcome": "skipped",
+            "message": "请先在书灵墨宝手动完成该任务，再点领取",
+            "credit": 0
+        }));
+    }
+    let task_id = task_record["id"].as_i64().unwrap_or(0);
+    if task_id <= 0 {
+        return Ok(json!({
+            "code": requested,
+            "outcome": "failed",
+            "message": "任务记录缺少 userTaskId"
+        }));
+    }
+    let earned = gateway_signed(
+        &token,
+        TASK_EARN_PATH,
+        &json!({
+            "userId": user,
+            "userTaskId": task_id,
+            "activityId": activity_id
+        }),
+        user,
+        app,
+    )?;
+    if gateway_code(&earned) != 0 {
+        return Ok(json!({
+            "code": requested,
+            "outcome": "failed",
+            "message": gateway_message(&earned, "领取墨滴失败")
+        }));
+    }
+    Ok(json!({
+        "code": requested,
+        "outcome": "done",
+        "message": format!("已领取 {points} 墨滴"),
+        "credit": points
+    }))
+}
+
 fn checkin_claim() -> Result<Value> {
     let record = sdk::account()?;
     let token = session_token(&record["secret"])?;
@@ -332,6 +700,14 @@ fn checkin_claim() -> Result<Value> {
     if user <= 0 {
         return Err(Error::http(401, "令牌里没有用户标识，请在墨宝网页重新登录后复制最新令牌"));
     }
+    let (active_done, active_message) = ensure_daily_active(&token, app, user);
+    let add_active = |base: String| -> String {
+        if active_message.is_empty() {
+            base
+        } else {
+            format!("{base}；{active_message}")
+        }
+    };
     let query = public_query(app, user, domain, org);
     let before = gateway_post(
         &token,
@@ -350,9 +726,11 @@ fn checkin_claim() -> Result<Value> {
     if activity_id <= 0 {
         return Ok(json!({
             "outcome": "inactive",
-            "message": gateway_message(&before, "当前没有进行中的领墨滴活动"),
+            "message": add_active(gateway_message(&before, "当前没有进行中的领墨滴活动")),
             "credit": null,
-            "streak": null
+            "streak": null,
+            "dailyActive": active_done,
+            "activeMessage": &active_message
         }));
     }
     let (days_before, points_before) = checkin_stat(&before);
@@ -367,16 +745,20 @@ fn checkin_claim() -> Result<Value> {
         if message.contains("已领") || message.contains("重复") || message.contains("签到过") {
             return Ok(json!({
                 "outcome": "done",
-                "message": message,
+                "message": add_active(message),
                 "credit": null,
-                "streak": days_before
+                "streak": days_before,
+                "dailyActive": active_done,
+                "activeMessage": &active_message
             }));
         }
         return Ok(json!({
             "outcome": "failed",
-            "message": message,
+            "message": add_active(message),
             "credit": null,
-            "streak": null
+            "streak": null,
+            "dailyActive": active_done,
+            "activeMessage": &active_message
         }));
     }
     let (days_after, points_after) = checkin_stat(&after);
@@ -384,16 +766,20 @@ fn checkin_claim() -> Result<Value> {
     if gained > 0 || days_after > days_before {
         Ok(json!({
             "outcome": "claimed",
-            "message": format!("已领 {gained} 墨滴，累计 {days_after} 天 / {points_after} 墨滴"),
+            "message": add_active(format!("已领 {gained} 墨滴，累计 {days_after} 天 / {points_after} 墨滴")),
             "credit": format!("+{gained} 墨滴"),
-            "streak": days_after
+            "streak": days_after,
+            "dailyActive": active_done,
+            "activeMessage": &active_message
         }))
     } else {
         Ok(json!({
             "outcome": "done",
-            "message": format!("今日已领，累计 {days_after} 天 / {points_after} 墨滴"),
+            "message": add_active(format!("今日已领，累计 {days_after} 天 / {points_after} 墨滴")),
             "credit": null,
-            "streak": days_after
+            "streak": days_after,
+            "dailyActive": active_done,
+            "activeMessage": &active_message
         }))
     }
 }
@@ -830,7 +1216,7 @@ fn metadata() -> Value {
             "model_refresh": true,
             "usage": true,
             "checkin": true,
-            "claims": false,
+            "claims": true,
             "web_login": false,
             "sse_model_rewrite": false,
             "sse_strip_newline_chunks": false,
@@ -853,9 +1239,10 @@ fn metadata() -> Value {
         "account_features": { "identifier": ["id"], "long_lived": false, "usage": true,
             "credit_detail": true, "credit_expiry": true, "expiry": ["expiresAt"] },
         "checkin": {
-            "description": "墨宝领墨滴活动，每天领一次；重复调用返回今日已领",
+            "description": "墨宝每日签到；未活跃时自动发一条墨宝对话点亮每日活跃，再领取签到墨滴",
             "modes": ["checkin"],
-            "daily": true
+            "daily": true,
+            "growth": true
         },
         "default_models": fallback_models(),
         "settings_schema": settings_schema()
@@ -1080,6 +1467,7 @@ fn forward_gateway(params: &Value, secret: &Value) -> Result<()> {
             }
         }
     }
+    reasoning_replay::restore_reasoning(&mut payload);
     let headers = json!({
         "content-type": "application/json",
         "accept": "text/event-stream",
@@ -1090,23 +1478,37 @@ fn forward_gateway(params: &Value, secret: &Value) -> Result<()> {
         "sec-ch-ua-mobile": "?0",
         "sec-ch-ua-platform": "\"Windows\""
     });
-    let mut response = http::open("POST", &url, headers, Some(&payload))?;
-    if !(200..300).contains(&response.status) {
-        let status = response.status;
-        let bytes = response.bytes(1024 * 1024).unwrap_or_default();
-        let detail = String::from_utf8_lossy(&bytes);
-        let detail = detail.trim();
+    let mut thinking_fallback = false;
+    let mut response = loop {
+        let attempt = http::open("POST", &url, headers.clone(), Some(&payload))?;
+        if (200..300).contains(&attempt.status) {
+            break attempt;
+        }
+        let status = attempt.status;
+        let bytes = attempt.bytes(1024 * 1024).unwrap_or_default();
+        let detail = String::from_utf8_lossy(&bytes).trim().to_string();
+        if !thinking_fallback
+            && reasoning_replay::is_missing_reasoning_error(status, &detail)
+            && reasoning_replay::strip_thinking(&mut payload)
+        {
+            thinking_fallback = true;
+            continue;
+        }
         let message = if detail.is_empty() {
             format!("墨宝上游返回 {status}")
         } else {
             format!("墨宝上游返回 {status}：{}", detail.chars().take(400).collect::<String>())
         };
         return Err(Error::http(status, message).with_code("upstream_error"));
-    }
+    };
     sdk::stream_head(200)?;
+    let mut capture = reasoning_replay::StreamCapture::new();
     while let Some(chunk) = response.read()? {
+        capture.feed(&chunk);
+        capture.commit();
         sdk::stream_bytes(&chunk)?;
     }
+    capture.finish();
     Ok(())
 }
 
@@ -1370,6 +1772,8 @@ fn handle(method: &str, params: Value) -> Result<Value> {
         "admin.action" if params["action"] == "quota.sources" => Ok(json!([])),
         "admin.action" if params["action"] == "login.sms.send" => sms_send(&params),
         "admin.action" if params["action"] == "login.sms.verify" => sms_verify(&params),
+        "admin.action" if params["action"] == "growth.status" => growth_status(),
+        "admin.action" if params["action"] == "growth.task" => growth_task(&params["payload"]),
         "account.normalize" => normalize(&params),
         "account.view" => Ok(view(&params["secret"])),
         "account.identity" => Ok(json!(identity(&params["secret"])?)),
@@ -1410,3 +1814,29 @@ fn handle(method: &str, params: Value) -> Result<Value> {
 }
 
 sdk::export_provider!(handle);
+
+#[cfg(test)]
+mod growth_tests {
+    use super::*;
+
+    #[test]
+    fn beijing_day_key_uses_utc_plus_eight() {
+        assert_eq!(beijing_day_key(0), "1970-01-01");
+        // 2024-01-01 00:00:00 UTC 在北京时间仍是 1 月 1 日。
+        assert_eq!(beijing_day_key(1_704_067_200_000), "2024-01-01");
+        // 北京时间 2024-01-01 00:00 前后跨日。
+        assert_eq!(beijing_day_key(1_704_038_400_000), "2024-01-01");
+        assert_eq!(beijing_day_key(1_704_038_399_000), "2023-12-31");
+    }
+
+    #[test]
+    fn growth_task_whitelist_has_twelve_unique_ids() {
+        assert_eq!(GROWTH_TASK_IDS.len(), 12);
+        let mut ids: Vec<i64> = GROWTH_TASK_IDS.iter().map(|item| item.0).collect();
+        ids.sort_unstable();
+        ids.dedup();
+        assert_eq!(ids.len(), 12);
+        assert!(!ids.contains(&25));
+        assert!(!ids.contains(&27));
+    }
+}

@@ -12,6 +12,7 @@
     "chat.stream.v1",
     "login.forms.v1",
     "login.sms.v1",
+    "state.v1",
     "settings.v1",
     "settings.schema.v1",
     "errors.v1"
