@@ -14,7 +14,7 @@ use crate::endpoints;
 /// 表单里可能出现的凭据键名。前端按 prompt 的 key 提交，
 /// 但不同版本 / 不同入口（面板、/api/accounts、导入文件）用的键不一样，
 /// 全都收下才不会出现「明明填了却说没填」。
-const SID_KEYS: &[&str] = &["token", "wpsSid", "wps_sid", "sid", "secret", "key", "credential", "credentialJson"];
+const SID_KEYS: &[&str] = &["token", "wpsSid", "wps_sid", "sid", "secret", "key", "credential"];
 
 fn text(value: &Value, keys: &[&str]) -> String {
     keys.iter()
@@ -53,20 +53,6 @@ pub(crate) fn extract_from_text(raw: &str) -> String {
     String::new()
 }
 
-/// 文本 → wps_sid：JSON（{"wpsSid":"..."} / 导出 JSON）和自由文本（Cookie / 裸值）都认。
-fn sid_from_text(content: &str) -> String {
-    let content = content.trim();
-    if content.starts_with('{') {
-        if let Ok(value) = serde_json::from_str::<Value>(content) {
-            let from_json = text(&value, SID_KEYS);
-            if !from_json.is_empty() {
-                return extract_from_text(&from_json);
-            }
-        }
-    }
-    extract_from_text(content)
-}
-
 /// 按来源形态取 wps_sid。
 fn sid_of(params: &Value) -> String {
     let source = params.get("source").cloned().unwrap_or(Value::Null);
@@ -80,23 +66,30 @@ fn sid_of(params: &Value) -> String {
             let inputs = payload.get("inputs").cloned().unwrap_or(Value::Null);
             let from_inputs = text(&inputs, SID_KEYS);
             if !from_inputs.is_empty() {
-                return sid_from_text(&from_inputs);
+                return extract_from_text(&from_inputs);
             }
             let direct = text(&payload, SID_KEYS);
             if !direct.is_empty() {
-                return sid_from_text(&direct);
+                return extract_from_text(&direct);
             }
             // 有的入口把整条 Cookie 塞进单个字段。
             SID_KEYS
                 .iter()
                 .find_map(|key| payload.get(*key).and_then(Value::as_str))
-                .map(sid_from_text)
+                .map(extract_from_text)
                 .unwrap_or_default()
         }
         // 文本文件：内容就是凭据（可能是 Cookie、JSON 或裸值）。
         "file_text" => {
             let content = source.get("content").and_then(Value::as_str).unwrap_or("");
-            sid_from_text(content)
+            let from_text = extract_from_text(content);
+            if !from_text.is_empty() {
+                return from_text;
+            }
+            serde_json::from_str::<Value>(content)
+                .ok()
+                .map(|value| text(&value, SID_KEYS))
+                .unwrap_or_default()
         }
         // 兼容：老调用方直接把字段放顶层。
         _ => {
@@ -176,21 +169,15 @@ pub fn normalize(params: &Value) -> Result<Value> {
     let mut secret = secret_of(&sid, &user_id);
     let name = {
         let top = text(params, &["name"]);
-        if !top.is_empty() {
-            top
-        } else {
+        if top.is_empty() {
             let payload = params
                 .get("source")
                 .and_then(|source| source.get("payload"))
                 .cloned()
                 .unwrap_or(Value::Null);
-            let direct = text(&payload, &["name"]);
-            if !direct.is_empty() {
-                direct
-            } else {
-                let inputs = payload.get("inputs").cloned().unwrap_or(Value::Null);
-                text(&inputs, &["name"])
-            }
+            text(&payload, &["name"])
+        } else {
+            top
         }
     };
     if !name.is_empty() {
