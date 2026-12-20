@@ -161,6 +161,65 @@ impl ErrorTextPatcher {
     }
 }
 
+/// 上游流刚建立时先看一眼第一条事件：错误可能藏在 HTTP 200 的 SSE 里，
+/// 这时必须在给客户端发 200 之前识别出来，才能走重试/报错。
+pub enum InitialEvent {
+    NeedMore,
+    Data,
+    Error(Value),
+}
+
+fn is_error_value(value: &Value) -> bool {
+    value.get("error").is_some_and(|error| {
+        !error.is_null()
+            && *error != Value::Bool(false)
+            && error.as_str().is_none_or(|text| !text.trim().is_empty())
+    })
+}
+
+fn event_for_value(value: Value) -> InitialEvent {
+    if is_error_value(&value) {
+        InitialEvent::Error(value)
+    } else {
+        InitialEvent::Data
+    }
+}
+
+pub fn initial_sse_event(buffer: &[u8]) -> InitialEvent {
+    let trimmed = buffer.trim_ascii_start();
+    if trimmed.starts_with(b"{") {
+        if let Ok(text) = std::str::from_utf8(trimmed) {
+            if let Ok(value) = serde_json::from_str::<Value>(text.trim_end()) {
+                return event_for_value(value);
+            }
+        }
+    }
+    for line in buffer.split_inclusive(|byte| *byte == b'\n') {
+        if !line.ends_with(b"\n") {
+            continue;
+        }
+        let Ok(text) = std::str::from_utf8(line) else { continue; };
+        let body = text.trim_end_matches('\n').trim_end_matches('\r');
+        let Some(rest) = body.strip_prefix("data:") else { continue; };
+        let payload = rest.trim();
+        if payload.is_empty() {
+            continue;
+        }
+        if payload == "[DONE]" {
+            return InitialEvent::Data;
+        }
+        let Some(value) = parse_payload(payload) else {
+            return InitialEvent::Data;
+        };
+        return event_for_value(value);
+    }
+    if buffer.len() > 256 * 1024 {
+        InitialEvent::Data
+    } else {
+        InitialEvent::NeedMore
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -199,5 +258,25 @@ mod tests {
         assert!(rewrite_sse_line(line.as_bytes()).is_none());
         let mut patcher = ErrorTextPatcher::new();
         assert_eq!(patcher.push(line.as_bytes()).as_deref(), Some(line.as_bytes()));
+    }
+
+    #[test]
+    fn recognizes_sse_error_before_head() {
+        assert!(matches!(
+            initial_sse_event(b"data: {\"error\":{\"message\":\"missing reasoning_content\"}}\n\n"),
+            InitialEvent::Error(_)
+        ));
+        assert!(matches!(
+            initial_sse_event(b"{\"error\":{\"message\":\"missing reasoning_content\"}}"),
+            InitialEvent::Error(_)
+        ));
+        assert!(matches!(
+            initial_sse_event(b"data: {\"choices\":[{\"delta\":{\"content\":\"hi\"}}]}\n\n"),
+            InitialEvent::Data
+        ));
+        assert!(matches!(
+            initial_sse_event(b"data: {\"choices\":[{\"delta\":{\"content\":\""),
+            InitialEvent::NeedMore
+        ));
     }
 }

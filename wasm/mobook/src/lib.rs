@@ -1896,34 +1896,67 @@ fn forward_gateway(params: &Value, secret: &Value) -> Result<()> {
         "sec-ch-ua-mobile": "?0",
         "sec-ch-ua-platform": "\"Windows\""
     });
+    use upstream_error::InitialEvent;
     let mut thinking_fallback = false;
-    let mut response = loop {
-        let attempt = http::open("POST", &url, headers.clone(), Some(&payload))?;
-        if (200..300).contains(&attempt.status) {
-            break attempt;
+    let (mut response, prefetched) = 'request: loop {
+        let mut attempt = http::open("POST", &url, headers.clone(), Some(&payload))?;
+        if !(200..300).contains(&attempt.status) {
+            let status = attempt.status;
+            let bytes = attempt.bytes(1024 * 1024).unwrap_or_default();
+            let raw_detail = String::from_utf8_lossy(&bytes).trim().to_string();
+            let detail = upstream_error::specific_message_from_bytes(&bytes)
+                .unwrap_or(raw_detail);
+            if !thinking_fallback
+                && reasoning_replay::is_missing_reasoning_error(status, &detail)
+                && reasoning_replay::strip_thinking(&mut payload)
+            {
+                thinking_fallback = true;
+                continue 'request;
+            }
+            let message = if detail.is_empty() {
+                format!("墨宝上游返回 {status}")
+            } else {
+                format!("墨宝上游返回 {status}：{}", detail.chars().take(400).collect::<String>())
+            };
+            return Err(Error::http(status, message).with_code("upstream_error"));
         }
-        let status = attempt.status;
-        let bytes = attempt.bytes(1024 * 1024).unwrap_or_default();
-        let raw_detail = String::from_utf8_lossy(&bytes).trim().to_string();
-        let detail = upstream_error::specific_message_from_bytes(&bytes)
-            .unwrap_or(raw_detail);
-        if !thinking_fallback
-            && reasoning_replay::is_missing_reasoning_error(status, &detail)
-            && reasoning_replay::strip_thinking(&mut payload)
-        {
-            thinking_fallback = true;
-            continue;
+        // 上游可能用 HTTP 200 的 SSE 首帧返回错误；先看到第一条正常数据再向客户端发 200。
+        let mut initial = Vec::new();
+        loop {
+            let Some(chunk) = attempt.read()? else {
+                return Err(Error::http(502, "墨宝上游返回空流").with_code("upstream_error"));
+            };
+            initial.extend_from_slice(&chunk);
+            match upstream_error::initial_sse_event(&initial) {
+                InitialEvent::NeedMore => continue,
+                InitialEvent::Data => break,
+                InitialEvent::Error(value) => {
+                    let detail = upstream_error::specific_message(&value)
+                        .unwrap_or_else(|| value.get("error").map(|error| error.to_string()).unwrap_or_else(|| value.to_string()));
+                    if !thinking_fallback
+                        && reasoning_replay::is_missing_reasoning_message(&detail)
+                        && reasoning_replay::strip_thinking(&mut payload)
+                    {
+                        thinking_fallback = true;
+                        continue 'request;
+                    }
+                    return Err(Error::http(
+                        502,
+                        format!("墨宝上游错误：{}", detail.chars().take(400).collect::<String>()),
+                    ).with_code("upstream_error"));
+                }
+            }
         }
-        let message = if detail.is_empty() {
-            format!("墨宝上游返回 {status}")
-        } else {
-            format!("墨宝上游返回 {status}：{}", detail.chars().take(400).collect::<String>())
-        };
-        return Err(Error::http(status, message).with_code("upstream_error"));
+        break (attempt, initial);
     };
     sdk::stream_head(200)?;
     let mut capture = reasoning_replay::StreamCapture::new();
     let mut patcher = upstream_error::ErrorTextPatcher::new();
+    capture.feed(&prefetched);
+    capture.commit();
+    if let Some(forward) = patcher.push(&prefetched) {
+        sdk::stream_bytes(&forward)?;
+    }
     while let Some(chunk) = response.read()? {
         capture.feed(&chunk);
         capture.commit();

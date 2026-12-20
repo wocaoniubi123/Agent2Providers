@@ -154,6 +154,9 @@ impl StreamCapture {
         }
         let mut pairs = Vec::new();
         for choice in self.choices.values() {
+            if choice.reasoning.is_empty() {
+                continue;
+            }
             for id in &choice.tool_ids {
                 pairs.push((id.clone(), choice.reasoning.clone()));
             }
@@ -205,7 +208,7 @@ fn lookup_reasoning<'a>(document: &'a Value, id: &str, now: i64) -> Option<&'a s
     if expires_at <= now {
         return None;
     }
-    entry.get("reasoning").and_then(Value::as_str)
+    entry.get("reasoning").and_then(Value::as_str).filter(|text| !text.is_empty())
 }
 
 fn content_key(text: &str) -> String {
@@ -325,8 +328,15 @@ fn apply_reasoning(payload: &mut Value, document: &Value, now: i64) {
         if conflict {
             continue;
         }
-        if let (Some(reasoning), Some(object)) = (matched, message.as_object_mut()) {
-            object.insert("reasoning_content".to_string(), Value::String(reasoning));
+        if let Some(reasoning) = matched {
+            if let Some(object) = message.as_object_mut() {
+                object.insert("reasoning_content".to_string(), Value::String(reasoning));
+            }
+        } else if let Some(object) = message.as_object_mut() {
+            // 空字符串会被上游当成“没有回传思考内容”；缓存缺失时删掉，交给关闭思考的重试兜底。
+            if object.get("reasoning_content").and_then(Value::as_str) == Some("") {
+                object.remove("reasoning_content");
+            }
         }
     }
 }
@@ -421,27 +431,41 @@ fn remember(pairs: Vec<(String, String)>) {
     }
 }
 
-/// 只针对上游明确返回“缺思考内容”的 non-2xx 错误做一次非思考兜底。
-pub fn is_missing_reasoning_error(status: u16, detail: &str) -> bool {
-    if status < 400 {
-        return false;
-    }
+/// 判断错误文案是否是上游明确报“思考模式缺少 reasoning_content”。
+pub fn is_missing_reasoning_message(detail: &str) -> bool {
     let lower = detail.to_ascii_lowercase();
     lower.contains("reasoning_content")
         && lower.contains("thinking mode")
         && lower.contains("passed back")
 }
 
-/// 仅用于缓存缺失后的重试：去掉本轮思考开关，避免重发同样被拒的请求。
+/// 只针对上游明确返回“缺思考内容”的 non-2xx 错误做一次非思考兜底。
+pub fn is_missing_reasoning_error(status: u16, detail: &str) -> bool {
+    if status < 400 {
+        return false;
+    }
+    is_missing_reasoning_message(detail)
+}
+
+/// 仅用于缓存缺失后的重试：显式关闭思考，避免上游在字段缺失时默认回到思考模式。
 pub fn strip_thinking(payload: &mut Value) -> bool {
     let Some(object) = payload.as_object_mut() else {
         return false;
     };
     let mut changed = false;
-    for key in ["reasoning_effort", "reasoning", "thinking"] {
+    for key in ["reasoning_effort", "reasoning", "reasoning_summary"] {
         if object.remove(key).is_some() {
             changed = true;
         }
+    }
+    let already_disabled = object
+        .get("thinking")
+        .and_then(|value| value.get("type"))
+        .and_then(Value::as_str)
+        == Some("disabled");
+    if !already_disabled {
+        object.insert("thinking".to_string(), json!({ "type": "disabled" }));
+        changed = true;
     }
     changed
 }
@@ -477,7 +501,7 @@ mod tests {
     }
 
     #[test]
-    fn captures_empty_reasoning_for_finished_tool_call() {
+    fn does_not_cache_empty_reasoning_for_finished_tool_call() {
         let mut capture = StreamCapture::new();
         capture.feed(
             b"data: {\"choices\":[{\"index\":0,\"delta\":{\"tool_calls\":[{\"index\":0,\"id\":\"call_empty\"}]}}]}\n\n",
@@ -485,10 +509,7 @@ mod tests {
         capture.feed(
             b"data: {\"choices\":[{\"index\":0,\"delta\":{},\"finish_reason\":\"tool_calls\"}]}\n\n",
         );
-        assert_eq!(
-            capture.completed_pairs(),
-            vec![("call_empty".to_string(), String::new())]
-        );
+        assert!(capture.completed_pairs().is_empty());
     }
 
     #[test]
@@ -501,6 +522,9 @@ mod tests {
         assert!(!is_missing_reasoning_error(
             200,
             "reasoning_content thinking mode passed back"
+        ));
+        assert!(is_missing_reasoning_message(
+            "The `reasoning_content` in the thinking mode must be passed back to the API."
         ));
     }
 
@@ -543,7 +567,7 @@ mod tests {
     }
 
     #[test]
-    fn restores_cached_empty_reasoning() {
+    fn removes_empty_reasoning_when_cache_is_empty() {
         let document = json!({
             "entries": { "empty": { "reasoning": "", "expiresAt": 2000 } }
         });
@@ -553,13 +577,30 @@ mod tests {
                 {
                     "role": "assistant",
                     "content": null,
+                    "reasoning_content": "",
                     "tool_calls": [{ "id": "empty" }]
                 },
                 { "role": "tool", "tool_call_id": "empty", "content": "ok" }
             ]
         });
         apply_reasoning(&mut payload, &document, 1000);
-        assert_eq!(payload["messages"][1]["reasoning_content"], "");
+        assert!(payload["messages"][1].get("reasoning_content").is_none());
+    }
+
+    #[test]
+    fn fallback_explicitly_disables_thinking() {
+        let mut payload = json!({
+            "model": "deepseek-v4.1-flash-1214",
+            "reasoning_effort": "high",
+            "reasoning_summary": "auto",
+            "thinking": { "type": "enabled" },
+            "messages": []
+        });
+        assert!(strip_thinking(&mut payload));
+        assert_eq!(payload["thinking"]["type"], "disabled");
+        assert!(payload.get("reasoning_effort").is_none());
+        assert!(payload.get("reasoning_summary").is_none());
+        assert!(!strip_thinking(&mut payload));
     }
 
     #[test]
