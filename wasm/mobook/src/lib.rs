@@ -535,6 +535,96 @@ fn ensure_daily_active(
     )
 }
 
+/// 兑换连续活跃 7 / 14 / 28 天奖励；只在平台已把奖励置为可兑换（status=1）时调用。
+fn redeem_active_rewards(token: &str, app: i64, user: i64) -> (i64, String) {
+    let stat = match gateway_signed(
+        token,
+        "/activity/queryUserActiveStat",
+        &json!({ "userId": user }),
+        user,
+        app,
+    ) {
+        Ok(value) if gateway_code(&value) == 0 => value,
+        Ok(value) => {
+            return (
+                0,
+                format!(
+                    "活跃奖励查询失败：{}",
+                    gateway_message(&value, "queryUserActiveStat 失败")
+                ),
+            );
+        }
+        Err(error) => return (0, format!("活跃奖励查询失败：{}", error.message)),
+    };
+    let data = &stat["data"];
+    let active_days = data["userActiveStat"]["activeDays"].as_i64().unwrap_or(0);
+    let stat_id = data["userActiveStat"]["id"]
+        .as_i64()
+        .or_else(|| data["userActiveReward"]["userActiveStatId"].as_i64())
+        .unwrap_or(0);
+    if stat_id <= 0 {
+        return (0, "活跃奖励：没有当月活跃统计".to_string());
+    }
+    let rewards = match gateway_signed(
+        token,
+        "/activity/queryUserActiveRewardList",
+        &json!({ "userActiveStatId": stat_id }),
+        user,
+        app,
+    ) {
+        Ok(value) if gateway_code(&value) == 0 => value,
+        Ok(value) => {
+            return (
+                0,
+                format!(
+                    "活跃奖励查询失败：{}",
+                    gateway_message(&value, "queryUserActiveRewardList 失败")
+                ),
+            );
+        }
+        Err(error) => return (0, format!("活跃奖励查询失败：{}", error.message)),
+    };
+    let mut redeemed = 0i64;
+    let mut points = 0i64;
+    if let Some(rows) = rewards["data"].as_array() {
+        for reward in rows {
+            if reward["status"].as_i64() != Some(1) {
+                continue;
+            }
+            let Some(reward_id) = reward["id"].as_i64().filter(|id| *id > 0) else {
+                continue;
+            };
+            match gateway_signed(
+                token,
+                "/activity/redeemUserActiveReward",
+                &json!({ "userActiveStatId": stat_id, "userActiveRewardId": reward_id }),
+                user,
+                app,
+            ) {
+                Ok(value) if gateway_code(&value) == 0 => {
+                    redeemed += 1;
+                    points += value["data"]["ext"]["point"]
+                        .as_i64()
+                        .or_else(|| reward["ext"]["point"].as_i64())
+                        .unwrap_or(0);
+                }
+                _ => {}
+            }
+        }
+    }
+    if redeemed > 0 {
+        (
+            redeemed,
+            format!("活跃奖励：已兑换 {redeemed} 档，共 +{points} 墨滴"),
+        )
+    } else {
+        (
+            0,
+            format!("活跃奖励：连续活跃 {active_days} 天，暂无可兑换档位"),
+        )
+    }
+}
+
 fn growth_status() -> Result<Value> {
     let record = sdk::account()?;
     let token = session_token(&record["secret"])?;
@@ -1060,18 +1150,27 @@ fn checkin_claim() -> Result<Value> {
     } else {
         ensure_daily_active(&token, app, user)
     };
-    let message = if active_message.is_empty() {
-        base_message
+    let (active_rewards, active_rewards_message) = if outcome == "failed" {
+        (0, String::new())
     } else {
-        format!("{base_message}；{active_message}")
+        redeem_active_rewards(&token, app, user)
     };
+    let mut message = base_message;
+    if !active_message.is_empty() {
+        message = format!("{message}；{active_message}");
+    }
+    if !active_rewards_message.is_empty() {
+        message = format!("{message}；{active_rewards_message}");
+    }
     Ok(json!({
         "outcome": outcome,
         "message": message,
         "credit": credit,
         "streak": streak,
         "dailyActive": active_done,
-        "activeMessage": active_message
+        "activeMessage": active_message,
+        "activeRewards": active_rewards,
+        "activeRewardMessage": active_rewards_message
     }))
 }
 
