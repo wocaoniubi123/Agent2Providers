@@ -12,6 +12,8 @@
 
 use std::collections::BTreeMap;
 
+use sha2::{Digest, Sha256};
+
 use agent2api_wasm_sdk::{
     self as sdk, json,
     state::{self, Scope},
@@ -22,7 +24,7 @@ const STATE_KEY: &str = "reasoning-replay";
 const SCHEMA: u32 = 1;
 /// 跨轮工具调用通常在一两分钟内完成；长任务/中断续跑仍可能跨越数小时。
 const TTL_MS: i64 = 24 * 60 * 60 * 1000;
-const MAX_ENTRIES: usize = 128;
+const MAX_ENTRIES: usize = 256;
 /// 宿主账号级单个 state 值上限 256 KiB，留出余量。
 const MAX_STATE_BYTES: usize = 240 * 1024;
 const MAX_REASONING_BYTES: usize = 192 * 1024;
@@ -32,6 +34,7 @@ const MAX_PENDING_BYTES: usize = 4 * 1024 * 1024;
 #[derive(Default)]
 struct ChoiceState {
     reasoning: String,
+    content: String,
     tool_ids: Vec<String>,
     finished: bool,
 }
@@ -107,6 +110,11 @@ impl StreamCapture {
             let index = choice.get("index").and_then(Value::as_u64).unwrap_or(0);
             let state = self.choices.entry(index).or_default();
             if let Some(delta) = choice.get("delta") {
+                if let Some(content) = delta.get("content").and_then(Value::as_str) {
+                    if !content.is_empty() {
+                        state.content.push_str(content);
+                    }
+                }
                 let reasoning = delta
                     .get("reasoning_content")
                     .and_then(Value::as_str)
@@ -136,7 +144,9 @@ impl StreamCapture {
         }
     }
 
-    /// 一轮完整响应与 tool_call 同时到齐后，返回待缓存的 (tool_call_id, reasoning)。
+    /// 一轮完整响应到齐后，返回待缓存的 (消息键, reasoning)。
+    /// tool call 用 id 建键；没有 tool call 的最终回答按正文哈希建键，
+    /// 这样下一轮多轮历史里的所有 assistant 消息都能找回原始思考内容。
     fn completed_pairs(&self) -> Vec<(String, String)> {
         let complete = self.done || self.choices.values().any(|choice| choice.finished);
         if !complete || self.abandoned {
@@ -144,11 +154,11 @@ impl StreamCapture {
         }
         let mut pairs = Vec::new();
         for choice in self.choices.values() {
-            if choice.tool_ids.is_empty() {
-                continue;
-            }
             for id in &choice.tool_ids {
                 pairs.push((id.clone(), choice.reasoning.clone()));
+            }
+            if !choice.content.is_empty() {
+                pairs.push((content_key(&choice.content), choice.reasoning.clone()));
             }
         }
         pairs
@@ -198,15 +208,29 @@ fn lookup_reasoning<'a>(document: &'a Value, id: &str, now: i64) -> Option<&'a s
     entry.get("reasoning").and_then(Value::as_str)
 }
 
-fn is_missing_tool_reasoning(message: &Value) -> bool {
-    if message.get("role").and_then(Value::as_str) != Some("assistant") {
-        return false;
+fn content_key(text: &str) -> String {
+    let digest = Sha256::digest(text.as_bytes());
+    format!("content:{}", &format!("{:x}", digest)[..32])
+}
+
+fn message_content_text(message: &Value) -> Option<String> {
+    match message.get("content")? {
+        Value::String(text) if !text.is_empty() => Some(text.clone()),
+        Value::Array(parts) => {
+            let mut out = String::new();
+            for part in parts {
+                if let Some(text) = part.get("text").and_then(Value::as_str) {
+                    out.push_str(text);
+                }
+            }
+            (!out.is_empty()).then_some(out)
+        }
+        _ => None,
     }
-    let has_tool_calls = message
-        .get("tool_calls")
-        .and_then(Value::as_array)
-        .is_some_and(|calls| !calls.is_empty());
-    if !has_tool_calls {
+}
+
+fn is_missing_reasoning(message: &Value) -> bool {
+    if message.get("role").and_then(Value::as_str) != Some("assistant") {
         return false;
     }
     !message
@@ -215,18 +239,25 @@ fn is_missing_tool_reasoning(message: &Value) -> bool {
         .is_some_and(|text| !text.is_empty())
 }
 
-/// 把当前用户轮次里缺失的 assistant reasoning_content 按 tool_call id 补回。
-/// 旧用户轮次不动；`2.txt` 这类报文里只有最后一个 user 之后的工具调用需要回填。
+fn has_tool_context(messages: &[Value]) -> bool {
+    messages.iter().any(|message| {
+        message.get("role").and_then(Value::as_str) == Some("tool")
+            || (message.get("role").and_then(Value::as_str) == Some("assistant")
+                && message
+                    .get("tool_calls")
+                    .and_then(Value::as_array)
+                    .is_some_and(|calls| !calls.is_empty()))
+    })
+}
+
+/// 思维链出现 tool call 后，历史里的每个 assistant 消息都必须回传
+/// reasoning_content。按 tool_call id 补工具消息，按正文哈希补普通最终回答；
+/// 扫描全部历史，不再只限于最后一个 user 之后。
 pub fn restore_reasoning(payload: &mut Value) {
     let Some(messages) = payload.get("messages").and_then(Value::as_array) else {
         return;
     };
-    let start = messages
-        .iter()
-        .rposition(|message| message.get("role").and_then(Value::as_str) == Some("user"))
-        .map(|index| index + 1)
-        .unwrap_or(0);
-    if !messages[start..].iter().any(is_missing_tool_reasoning) {
+    if !has_tool_context(messages) || !messages.iter().any(is_missing_reasoning) {
         return;
     }
     let Ok(snapshot) = state::get(Scope::Account, STATE_KEY, SCHEMA) else {
@@ -243,13 +274,22 @@ fn apply_reasoning(payload: &mut Value, document: &Value, now: i64) {
     let Some(messages) = payload.get_mut("messages").and_then(Value::as_array_mut) else {
         return;
     };
-    let start = messages
-        .iter()
-        .rposition(|message| message.get("role").and_then(Value::as_str) == Some("user"))
-        .map(|index| index + 1)
-        .unwrap_or(0);
-    for message in &mut messages[start..] {
-        if !is_missing_tool_reasoning(message) {
+    if !has_tool_context(messages) {
+        return;
+    }
+    for message in messages.iter_mut() {
+        if !is_missing_reasoning(message) {
+            continue;
+        }
+        if let Some(reasoning) = message
+            .get("reasoning")
+            .and_then(Value::as_str)
+            .filter(|text| !text.is_empty())
+            .map(str::to_string)
+        {
+            if let Some(object) = message.as_object_mut() {
+                object.insert("reasoning_content".to_string(), Value::String(reasoning));
+            }
             continue;
         }
         let ids: Vec<String> = message
@@ -261,19 +301,23 @@ fn apply_reasoning(payload: &mut Value, document: &Value, now: i64) {
             .filter(|id| !id.is_empty())
             .map(str::to_string)
             .collect();
-        if ids.is_empty() {
-            continue;
-        }
         let mut matched: Option<String> = None;
         let mut conflict = false;
-        for id in ids {
-            if let Some(reasoning) = lookup_reasoning(&document, &id, now) {
+        for id in &ids {
+            if let Some(reasoning) = lookup_reasoning(&document, id, now) {
                 if let Some(previous) = &matched {
                     if previous != reasoning {
                         conflict = true;
                         break;
                     }
                 } else {
+                    matched = Some(reasoning.to_string());
+                }
+            }
+        }
+        if matched.is_none() && !conflict {
+            if let Some(text) = message_content_text(message) {
+                if let Some(reasoning) = lookup_reasoning(&document, &content_key(&text), now) {
                     matched = Some(reasoning.to_string());
                 }
             }
@@ -461,7 +505,7 @@ mod tests {
     }
 
     #[test]
-    fn restores_only_current_turn_tool_messages() {
+    fn restores_reasoning_across_all_turns() {
         let document = json!({
             "entries": {
                 "old": { "reasoning": "旧轮", "expiresAt": 2000 },
@@ -493,7 +537,7 @@ mod tests {
         });
         apply_reasoning(&mut payload, &document, 1000);
         let messages = payload["messages"].as_array().unwrap();
-        assert!(messages[1].get("reasoning_content").is_none());
+        assert_eq!(messages[1]["reasoning_content"], "旧轮");
         assert_eq!(messages[4]["reasoning_content"], "先想一步");
         assert_eq!(messages[7]["reasoning_content"], "已有原文");
     }
@@ -516,5 +560,59 @@ mod tests {
         });
         apply_reasoning(&mut payload, &document, 1000);
         assert_eq!(payload["messages"][1]["reasoning_content"], "");
+    }
+
+    #[test]
+    fn captures_and_restores_final_answer_reasoning() {
+        let mut capture = StreamCapture::new();
+        capture.feed(
+            b"data: {\"choices\":[{\"index\":0,\"delta\":{\"reasoning_content\":\"\\u601d\\u8003\"}}]}\n\n",
+        );
+        capture.feed(
+            b"data: {\"choices\":[{\"index\":0,\"delta\":{\"content\":\"\\u7b54\\u6848\"}}]}\n\n",
+        );
+        capture.feed(
+            b"data: {\"choices\":[{\"index\":0,\"delta\":{},\"finish_reason\":\"stop\"}]}\n\n",
+        );
+        let pairs = capture.completed_pairs();
+        assert_eq!(
+            pairs,
+            vec![(content_key("答案"), "思考".to_string())]
+        );
+        let entries: serde_json::Map<String, Value> = pairs
+            .into_iter()
+            .map(|(key, reasoning)| (key, json!({ "reasoning": reasoning, "expiresAt": 2000 })))
+            .collect();
+        let document = json!({ "entries": Value::Object(entries) });
+        let mut payload = json!({
+            "messages": [
+                { "role": "user", "content": "go" },
+                { "role": "assistant", "content": "", "tool_calls": [{ "id": "call_a" }] },
+                { "role": "tool", "tool_call_id": "call_a", "content": "ok" },
+                { "role": "assistant", "content": "答案" },
+                { "role": "user", "content": "继续" }
+            ]
+        });
+        apply_reasoning(&mut payload, &document, 1000);
+        assert_eq!(payload["messages"][3]["reasoning_content"], "思考");
+    }
+
+    #[test]
+    fn copies_existing_reasoning_field_for_tool_history() {
+        let document = json!({ "entries": {} });
+        let mut payload = json!({
+            "messages": [
+                { "role": "user", "content": "go" },
+                {
+                    "role": "assistant",
+                    "content": "答案",
+                    "reasoning": "已有思考",
+                    "tool_calls": [{ "id": "call_a" }]
+                },
+                { "role": "tool", "tool_call_id": "call_a", "content": "ok" }
+            ]
+        });
+        apply_reasoning(&mut payload, &document, 1000);
+        assert_eq!(payload["messages"][1]["reasoning_content"], "已有思考");
     }
 }

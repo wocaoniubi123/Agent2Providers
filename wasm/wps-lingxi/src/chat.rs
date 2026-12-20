@@ -371,7 +371,6 @@ pub fn forward(params: &Value) -> Result<Value> {
         }
 
         let mut output = Output::new(&model);
-        output.begin()?;
         let result = stream_response(response, &mut output);
         return match result {
             Ok((usage, tool_call)) => {
@@ -387,6 +386,68 @@ pub fn forward(params: &Value) -> Result<Value> {
     Err(last_error.unwrap_or_else(|| Error::http(502, "WPS 灵犀对话失败")))
 }
 
+fn code_text(value: &Value) -> Option<String> {
+    match value {
+        Value::String(text) if !text.trim().is_empty() => Some(text.trim().to_string()),
+        Value::Number(number) => Some(number.to_string()),
+        _ => None,
+    }
+}
+
+fn short_detail(text: &str) -> String {
+    text.trim().chars().take(300).collect()
+}
+
+fn frame_error_text(frame: &Value) -> Option<String> {
+    if let Some(error) = frame.get("error").filter(|value| !value.is_null()) {
+        if let Some(text) = error.as_str().filter(|text| !text.trim().is_empty()) {
+            return Some(short_detail(text));
+        }
+        let message = error["message"]
+            .as_str()
+            .or_else(|| error["msg"].as_str())
+            .unwrap_or("")
+            .trim();
+        let code = error
+            .get("code")
+            .and_then(code_text)
+            .or_else(|| error["type"].as_str().map(str::to_string));
+        if !message.is_empty() {
+            return Some(short_detail(&match code {
+                Some(code) => format!("{code} {message}"),
+                None => message.to_string(),
+            }));
+        }
+        return Some(short_detail(&error.to_string()));
+    }
+    if frame["success"].as_bool() == Some(false) {
+        let message = frame["message"]
+            .as_str()
+            .or_else(|| frame["msg"].as_str())
+            .unwrap_or("WPS 灵犀返回 success=false");
+        let code = frame.get("code").and_then(code_text);
+        return Some(short_detail(&match code {
+            Some(code) => format!("{code} {message}"),
+            None => message.to_string(),
+        }));
+    }
+    if let Some(code) = frame.get("code").and_then(code_text) {
+        let lower = code.to_ascii_lowercase();
+        if !matches!(lower.as_str(), "0" | "200" | "ok" | "success") {
+            let message = frame["message"]
+                .as_str()
+                .or_else(|| frame["msg"].as_str())
+                .unwrap_or("WPS 灵犀返回非成功状态码");
+            return Some(short_detail(&format!("{code} {message}")));
+        }
+    }
+    None
+}
+
+fn raw_preview(bytes: &[u8]) -> String {
+    short_detail(&String::from_utf8_lossy(bytes))
+}
+
 fn stream_response(mut response: http::Response, output: &mut Output) -> Result<(Option<Value>, bool)> {
     let mut decoder = sdk::sse::SseDecoder::default();
     let mut prev_text = String::new();
@@ -394,17 +455,30 @@ fn stream_response(mut response: http::Response, output: &mut Output) -> Result<
     let mut usage: Option<Value> = None;
     let mut frames = 0usize;
     let mut saw_tool_call = false;
+    let mut saw_output = false;
+    let mut raw = Vec::with_capacity(4096);
 
     while let Some(chunk) = response.read().map_err(|e| Error::http(502, format!("WPS 灵犀流读取失败：{}", e.message)))? {
+        if raw.len() < 4096 {
+            let take = (4096 - raw.len()).min(chunk.len());
+            raw.extend_from_slice(&chunk[..take]);
+        }
         for data in decoder.push(&chunk)? {
             let data = data.trim();
             if data.is_empty() { continue; }
-            if data == "[DONE]" { return Ok((usage, saw_tool_call)); }
+            if data == "[DONE]" {
+                if !saw_output {
+                    return Err(Error::http(502, format!(
+                        "WPS 灵犀 SSE 在输出任何内容前结束（响应片段：{}）",
+                        raw_preview(&raw)
+                    )));
+                }
+                return Ok((usage, saw_tool_call));
+            }
             let Ok(frame) = serde_json::from_str::<Value>(data) else { continue };
             frames += 1;
-            if let Some(error) = frame.get("error").filter(|v| !v.is_null()) {
-                let said = error["message"].as_str().unwrap_or("");
-                return Err(Error::http(502, format!("WPS 灵犀 SSE 错误：{}", said.chars().take(200).collect::<String>())));
+            if let Some(detail) = frame_error_text(&frame) {
+                return Err(Error::http(502, format!("WPS 灵犀 SSE 错误：{detail}")));
             }
             if let Some(u) = usage_of(&frame) { usage = Some(u); }
             let Some(choices) = frame["choices"].as_array() else { continue };
@@ -414,23 +488,44 @@ fn stream_response(mut response: http::Response, output: &mut Output) -> Result<
                     if text.starts_with(&prev_text) && text.len() > prev_text.len() {
                         let delta = &text[prev_text.len()..];
                         output.text(delta)?;
+                        saw_output = true;
                     } else if prev_text.is_empty() || !prev_text.starts_with(text) {
                         output.text(text)?;
+                        saw_output = true;
                     }
                     prev_text = text.to_string();
+                } else if let Some(delta_text) = choice["delta"]["content"]
+                    .as_str()
+                    .filter(|text| !text.is_empty())
+                {
+                    output.text(delta_text)?;
+                    saw_output = true;
                 }
                 let reasoning = choice["reasoning_content"].as_str().unwrap_or("");
                 if !reasoning.is_empty() {
                     if reasoning.starts_with(&prev_reasoning) && reasoning.len() > prev_reasoning.len() {
                         let delta = &reasoning[prev_reasoning.len()..];
                         output.reasoning(delta)?;
+                        saw_output = true;
                     } else if prev_reasoning.is_empty() || !prev_reasoning.starts_with(reasoning) {
                         output.reasoning(reasoning)?;
+                        saw_output = true;
                     }
                     prev_reasoning = reasoning.to_string();
+                } else if let Some(delta_reasoning) = choice["delta"]["reasoning_content"]
+                    .as_str()
+                    .or_else(|| choice["delta"]["reasoning"].as_str())
+                    .filter(|text| !text.is_empty())
+                {
+                    output.reasoning(delta_reasoning)?;
+                    saw_output = true;
                 }
                 // WPS 的 tool_calls 也是增量：首帧带 id/type/name，后续帧只带 arguments 增量
-                if let Some(tool_calls) = choice["tool_calls"].as_array() {
+                let tool_calls = choice["tool_calls"]
+                    .as_array()
+                    .filter(|calls| !calls.is_empty())
+                    .or_else(|| choice["delta"]["tool_calls"].as_array());
+                if let Some(tool_calls) = tool_calls {
                     for tc in tool_calls {
                         let index = tc["index"].as_i64().unwrap_or(0);
                         let id = tc["id"].as_str().unwrap_or("");
@@ -447,23 +542,37 @@ fn stream_response(mut response: http::Response, output: &mut Output) -> Result<
                         }
                         saw_tool_call = true;
                         output.tool_call(delta)?;
+                        saw_output = true;
                     }
                 }
             }
         }
     }
-    if frames == 0 {
-        return Err(Error::http(502, "WPS 灵犀 SSE 流结束但没有任何帧"));
+    if frames == 0 || !saw_output {
+        return Err(Error::http(502, format!(
+            "WPS 灵犀 SSE 流结束但没有有效输出（响应片段：{}）",
+            raw_preview(&raw)
+        )));
     }
     Ok((usage, saw_tool_call))
 }
 
 fn usage_of(frame: &Value) -> Option<Value> {
     let u = frame.get("usage").filter(|v| v.is_object())?;
-    let prompt = u["prompt_tokens"].as_i64().unwrap_or(0);
-    let completion = u["completion_tokens"].as_i64().unwrap_or(0);
+    let prompt = u["prompt_tokens"]
+        .as_i64()
+        .or_else(|| u["input_tokens"].as_i64())
+        .unwrap_or(0);
+    let completion = u["completion_tokens"]
+        .as_i64()
+        .or_else(|| u["output_tokens"].as_i64())
+        .unwrap_or(0);
     let total = u["total_tokens"].as_i64().unwrap_or(prompt + completion);
-    let cached = u["cached_tokens"].as_i64().unwrap_or(0);
+    let cached = u["cached_tokens"]
+        .as_i64()
+        .or_else(|| u["prompt_cache_hit_tokens"].as_i64())
+        .or_else(|| u["prompt_tokens_details"]["cached_tokens"].as_i64())
+        .unwrap_or(0);
     if prompt == 0 && completion == 0 && total == 0 && cached == 0 {
         return None;
     }
@@ -473,4 +582,44 @@ fn usage_of(frame: &Value) -> Option<Value> {
         "total_tokens": total,
         "prompt_tokens_details": { "cached_tokens": cached },
     }))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn reads_nested_and_top_level_sse_errors() {
+        assert_eq!(
+            frame_error_text(&json!({
+                "error": { "code": "InvalidArgument", "message": "参数错误" }
+            })),
+            Some("InvalidArgument 参数错误".to_string())
+        );
+        assert_eq!(
+            frame_error_text(&json!({ "code": "InvalidArgument", "message": "参数错误" })),
+            Some("InvalidArgument 参数错误".to_string())
+        );
+        assert_eq!(
+            frame_error_text(&json!({ "success": false, "message": "失败" })),
+            Some("失败".to_string())
+        );
+        assert!(frame_error_text(&json!({ "choices": [{ "text": "ok" }] })).is_none());
+    }
+
+    #[test]
+    fn usage_accepts_openai_and_input_output_names() {
+        let usage = usage_of(&json!({
+            "usage": {
+                "input_tokens": 12,
+                "output_tokens": 3,
+                "prompt_tokens_details": { "cached_tokens": 4 }
+            }
+        }))
+        .unwrap();
+        assert_eq!(usage["prompt_tokens"], 12);
+        assert_eq!(usage["completion_tokens"], 3);
+        assert_eq!(usage["total_tokens"], 15);
+        assert_eq!(usage["prompt_tokens_details"]["cached_tokens"], 4);
+    }
 }

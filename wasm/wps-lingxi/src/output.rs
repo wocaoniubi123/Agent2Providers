@@ -37,18 +37,26 @@ impl Output {
         self.frame(json!({ "role": "assistant" }), None, None)
     }
 
+    fn ensure_started(&mut self) -> Result<()> {
+        if self.head { return Ok(()); }
+        self.begin()
+    }
+
     pub fn text(&mut self, delta: &str) -> Result<()> {
         if delta.is_empty() { return Ok(()); }
+        self.ensure_started()?;
         self.frame(json!({ "content": delta }), None, None)
     }
 
     pub fn reasoning(&mut self, delta: &str) -> Result<()> {
         if delta.is_empty() { return Ok(()); }
+        self.ensure_started()?;
         self.frame(json!({ "reasoning_content": delta }), None, None)
     }
 
     /// OpenAI 流式 tool_calls 增量：delta 是单条 {index, id?, type?, function?}。
     pub fn tool_call(&mut self, delta: Value) -> Result<()> {
+        self.ensure_started()?;
         self.frame(json!({ "tool_calls": [delta] }), None, None)
     }
 
