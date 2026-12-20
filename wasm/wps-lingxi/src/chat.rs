@@ -322,9 +322,12 @@ pub fn forward(params: &Value) -> Result<Value> {
 
     // 桌面客户端链路：会话粘性（复用旧 session）→ credits/runs 拿 run_id → 登记 execution_status → chat。
     // 粘着的 session 失效（上游 SQLNoRows）时强制新建、覆盖 state，重试一次。
-    let mut last_error: Option<Error> = None;
-    for attempt in 0..2i64 {
-        let session_id = resolve_session(&credentials, attempt > 0)?;
+    let mut session_retried = false;
+    let mut force_new_session = false;
+    let mut ai_retried = false;
+    loop {
+        let session_id = resolve_session(&credentials, force_new_session)?;
+        force_new_session = false;
         let run_id = create_run(&credentials, &session_id, &model, &last)?;
         let device_id = random_hex(32)?;
         execution_status(&credentials, &session_id, &run_id, &device_id)?;
@@ -363,8 +366,9 @@ pub fn forward(params: &Value) -> Result<Value> {
             let bytes = response.bytes(64 * 1024).unwrap_or_default();
             let text = String::from_utf8_lossy(&bytes).to_string();
             let trimmed: String = text.chars().take(200).collect();
-            if attempt == 0 && session_invalid(&text) {
-                last_error = Some(Error::http(502, format!("WPS 灵犀对话返回 HTTP {status}：{trimmed}")));
+            if !session_retried && session_invalid(&text) {
+                session_retried = true;
+                force_new_session = true;
                 continue;
             }
             return Err(Error::http(502, format!("WPS 灵犀对话返回 HTTP {status}：{trimmed}")));
@@ -372,18 +376,22 @@ pub fn forward(params: &Value) -> Result<Value> {
 
         let mut output = Output::new(&model);
         let result = stream_response(response, &mut output);
-        return match result {
+        match result {
             Ok((usage, tool_call)) => {
                 output.finish(if tool_call { "tool_calls" } else { "stop" }, usage)?;
-                Ok(json!({ "completed": true }))
+                return Ok(json!({ "completed": true }));
             }
             Err(error) => {
+                if !ai_retried && !output.started() && is_ai_service_error(&error) {
+                    ai_retried = true;
+                    continue;
+                }
+                let error = compact_ai_error(error, ai_retried);
                 let _ = output.failure(&error);
-                Err(error)
+                return Err(error);
             }
-        };
+        }
     }
-    Err(last_error.unwrap_or_else(|| Error::http(502, "WPS 灵犀对话失败")))
 }
 
 fn code_text(value: &Value) -> Option<String> {
@@ -396,6 +404,31 @@ fn code_text(value: &Value) -> Option<String> {
 
 fn short_detail(text: &str) -> String {
     text.trim().chars().take(300).collect()
+}
+
+fn is_ai_service_error(error: &Error) -> bool {
+    error.message.contains("AIError")
+}
+
+fn compact_ai_error(error: Error, retried: bool) -> Error {
+    if !is_ai_service_error(&error) {
+        return error;
+    }
+    let detail = error
+        .message
+        .strip_prefix("WPS 灵犀 SSE 错误：")
+        .unwrap_or(&error.message)
+        .trim();
+    let detail = match detail.strip_prefix("AIError ") {
+        Some(rest) => format!("AIError：{rest}"),
+        None => detail.to_string(),
+    };
+    let message = if retried {
+        format!("{detail}（已重试1次）")
+    } else {
+        detail
+    };
+    Error { message, ..error }
 }
 
 fn frame_error_text(frame: &Value) -> Option<String> {
@@ -621,5 +654,13 @@ mod tests {
         assert_eq!(usage["completion_tokens"], 3);
         assert_eq!(usage["total_tokens"], 15);
         assert_eq!(usage["prompt_tokens_details"]["cached_tokens"], 4);
+    }
+
+    #[test]
+    fn compacts_ai_service_error_after_retry() {
+        let error = Error::http(502, "WPS 灵犀 SSE 错误：AIError AI服务异常");
+        assert!(is_ai_service_error(&error));
+        let compact = compact_ai_error(error, true);
+        assert_eq!(compact.message, "AIError：AI服务异常（已重试1次）");
     }
 }

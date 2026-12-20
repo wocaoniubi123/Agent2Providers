@@ -42,6 +42,10 @@ impl Output {
         self.begin()
     }
 
+    pub fn started(&self) -> bool {
+        self.head
+    }
+
     pub fn text(&mut self, delta: &str) -> Result<()> {
         if delta.is_empty() { return Ok(()); }
         self.ensure_started()?;
