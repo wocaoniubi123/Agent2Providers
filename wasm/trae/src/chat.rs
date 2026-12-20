@@ -3,7 +3,9 @@
 
 use super::{
     account, client, credentials, device, endpoints, errors, events::{Decoder, Event}, headers,
-    models, payload, refresh, stream::Output, util,
+    models, payload, refresh,
+    stream::{parse_session_usage, Output, SessionCacheUsage},
+    util,
 };
 use super::errors::tag_error;
 use agent2api_wasm_sdk::{self as sdk, http, json, state::Scope, Error, Result, Value};
@@ -120,6 +122,7 @@ fn event_name(event: &Event) -> &'static str {
         Event::Error(_) => "error",
         Event::Usage(_) => "usage",
         Event::Output { .. } => "output",
+        Event::Metadata { .. } => "metadata",
         Event::Other => "other",
     }
 }
@@ -130,10 +133,87 @@ fn event_name(event: &Event) -> &'static str {
 /// 为什么要这段：2026-11-19 排查 Trae 502 时，同一份请求体直连上游 7 个账号全部
 /// 成功，过网关却只收到 23 字节。凭 `upstreamPayloadBytes` 一个数字分不出是
 /// 「上游没给」还是「宿主没交到插件手上」，这段把过程摊开在错误文案里。
-fn consume(mut response: http::Response, output: &mut Output, diag: &mut String) -> Result<()> {
+const CACHE_BACKFILL_ATTEMPTS: usize = 2;
+const CACHE_BACKFILL_BUDGET_MS: i64 = 1_500;
+const CACHE_BACKFILL_RETRY_DELAY_MS: i64 = 250;
+
+fn should_retry_session_usage_status(status: u16) -> bool {
+    (500..600).contains(&status)
+}
+
+fn fetch_session_usage(
+    secret: &Value,
+    use_ide_client: bool,
+    session_id: &str,
+    expected_input: i64,
+    expected_output: i64,
+) -> Option<SessionCacheUsage> {
+    if session_id.is_empty() || expected_input <= 0 || expected_output < 0 {
+        return None;
+    }
+    let start = util::now().ok()?;
+    let deadline = start.saturating_add(CACHE_BACKFILL_BUDGET_MS);
+    let url = format!("{}{}", endpoints::AGENT, endpoints::SESSION_USAGE);
+    let body = json!({ "session_id": session_id });
+    for attempt in 0..CACHE_BACKFILL_ATTEMPTS {
+        if attempt > 0 {
+            let remaining = deadline.saturating_sub(util::now().ok()?);
+            if remaining <= 0 {
+                return None;
+            }
+            let wait = remaining.min(CACHE_BACKFILL_RETRY_DELAY_MS) as u64;
+            if sdk::sleep(wait).is_err() {
+                return None;
+            }
+        }
+        let remaining = deadline.saturating_sub(util::now().ok()?);
+        if remaining <= 0 {
+            return None;
+        }
+        let Ok(req_headers) = headers::chat_with_client(secret, false, use_ide_client) else {
+            return None;
+        };
+        let Ok(response) =
+            http::open_timeout("POST", &url, req_headers, Some(&body), remaining as u64)
+        else {
+            continue;
+        };
+        if !(200..300).contains(&response.status) {
+            if should_retry_session_usage_status(response.status) {
+                continue;
+            }
+            return None;
+        }
+        let Ok(reply) = client::read(response) else {
+            continue;
+        };
+        if errors::failed(&reply.body) {
+            return None;
+        }
+        if let Some(candidate) = parse_session_usage(&reply.body, session_id) {
+            if candidate.input_tokens == expected_input
+                && candidate.output_tokens == expected_output
+            {
+                return Some(candidate);
+            }
+        }
+    }
+    None
+}
+
+fn consume(
+    mut response: http::Response,
+    output: &mut Output,
+    secret: &Value,
+    use_ide_client: bool,
+    diag: &mut String,
+) -> Result<()> {
     let status = response.status;
     let content_type = response.headers["content-type"].as_str().unwrap_or("").to_string();
     let mut decoder = Decoder::default();
+    let mut backfill = |sid: &str, input: i64, output_tokens: i64| {
+        fetch_session_usage(secret, use_ide_client, sid, input, output_tokens)
+    };
     let mut reads = 0usize;
     let mut total = 0usize;
     let mut names: Vec<&'static str> = Vec::new();
@@ -147,7 +227,7 @@ fn consume(mut response: http::Response, output: &mut Output, diag: &mut String)
             }
             Ok(None) => {
                 for event in decoder.finish()? {
-                    output.apply(event)?;
+                    output.apply_with_backfill(event, &mut backfill)?;
                 }
                 closed = "eof".to_string();
                 break output.end();
@@ -162,7 +242,7 @@ fn consume(mut response: http::Response, output: &mut Output, diag: &mut String)
             if names.len() < 10 && names.last() != Some(&event_name(&event)) {
                 names.push(event_name(&event));
             }
-            output.apply(event)?;
+            output.apply_with_backfill(event, &mut backfill)?;
             // 首内容前业务错误及时交给路由/续期；不消费错误后的正常文本。
             if !output.started && output.failure.is_some() {
                 closed = "early-fail".to_string();
@@ -272,7 +352,13 @@ pub fn forward(mut params: Value) -> Result<()> {
                 }
             } else {
                 let mut diag = String::new();
-                let outcome = consume(response, &mut output, &mut diag);
+                let outcome = consume(
+                    response,
+                    &mut output,
+                    active_secret,
+                    route.ide_client,
+                    &mut diag,
+                );
                 match outcome {
                     Err(mut error) => {
                         // 诊断必须进**返回值**。`output.end()` 返回的是内部 `failure`
@@ -345,4 +431,19 @@ pub fn forward(mut params: Value) -> Result<()> {
         }
     }
     Err(last)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::should_retry_session_usage_status;
+
+    #[test]
+    fn session_usage_only_retries_5xx_statuses() {
+        for status in [400, 401, 403, 404, 429] {
+            assert!(!should_retry_session_usage_status(status), "status={status} 不应重试");
+        }
+        for status in [500, 502, 503, 504] {
+            assert!(should_retry_session_usage_status(status), "status={status} 应允许重试一次");
+        }
+    }
 }
