@@ -6,15 +6,15 @@ use agent2api_wasm_sdk::{self as sdk, http, json, Error, Result, Value};
 use crate::{credentials, endpoints, output::Output, sign, util};
 
 /// 把 OpenAI 的 messages 转成 WPS 的 messages；system/developer 内容拼到 context 前。
-fn convert_messages(rows: &[Value]) -> (String, Vec<Value>) {
+fn convert_messages(rows: &[Value]) -> Result<(String, Vec<Value>)> {
     let mut system = String::new();
     let mut out: Vec<Value> = Vec::new();
-    for row in rows {
+    for (row_index, row) in rows.iter().enumerate() {
         let role = row["role"].as_str().unwrap_or("user");
         let text = content_text(&row["content"]);
-        if text.trim().is_empty() { continue; }
         match role {
             "system" | "developer" => {
+                if text.trim().is_empty() { continue; }
                 if !system.is_empty() { system.push_str("\n\n"); }
                 system.push_str(&text);
             }
@@ -24,11 +24,56 @@ fn convert_messages(rows: &[Value]) -> (String, Vec<Value>) {
                 }
             }
             "assistant" => {
-                let tool_calls = &row["tool_calls"];
-                let has_calls = tool_calls.as_array().is_some_and(|list| !list.is_empty());
-                if text.trim().is_empty() && !has_calls { continue; }
+                let mut calls = Vec::new();
+                if let Some(value) = row.get("tool_calls").filter(|value| !value.is_null()) {
+                    let list = value.as_array().ok_or_else(|| Error::http(400, format!(
+                        "WPS 灵犀 messages[{row_index}].tool_calls 必须是数组"
+                    )))?;
+                    for (call_index, raw_call) in list.iter().enumerate() {
+                        let mut call = raw_call.clone();
+                        let call_object = call.as_object_mut().ok_or_else(|| Error::http(400, format!(
+                            "WPS 灵犀 messages[{row_index}].tool_calls[{call_index}] 必须是对象"
+                        )))?;
+                        let function = call_object.get_mut("function").and_then(Value::as_object_mut)
+                            .ok_or_else(|| Error::http(400, format!(
+                                "WPS 灵犀 messages[{row_index}].tool_calls[{call_index}] 缺少 function 对象"
+                            )))?;
+                        let name = function.get("name").and_then(Value::as_str)
+                            .map(str::trim).unwrap_or("").to_string();
+                        if name.is_empty() {
+                            return Err(Error::http(400, format!(
+                                "WPS 灵犀 messages[{row_index}].tool_calls[{call_index}].function.name 必须是非空字符串"
+                            )));
+                        }
+                        match function.get("arguments").cloned() {
+                            None | Some(Value::Null) => {
+                                function.insert("arguments".to_string(), json!("{}"));
+                            }
+                            Some(Value::String(_)) => {}
+                            Some(other) => {
+                                let encoded = serde_json::to_string(&other).map_err(|_| Error::http(400, format!(
+                                    "WPS 灵犀 messages[{row_index}].tool_calls[{call_index}].function.arguments 无法序列化为字符串"
+                                )))?;
+                                function.insert("arguments".to_string(), json!(encoded));
+                            }
+                        }
+                        calls.push(call);
+                    }
+                }
+                let has_calls = !calls.is_empty();
+                let reasoning = row["reasoning_content"]
+                    .as_str()
+                    .or_else(|| row["reasoning"].as_str())
+                    .filter(|value| !value.is_empty());
+                if text.trim().is_empty() && !has_calls && reasoning.is_none() { continue; }
                 let mut message = json!({ "role": "assistant", "content": text });
-                if has_calls { message["tool_calls"] = tool_calls.clone(); }
+                if has_calls { message["tool_calls"] = json!(calls); }
+                if let Some(reasoning) = reasoning {
+                    message["reasoning_content"] = json!(reasoning);
+                    if let Some(raw) = row["reasoning"].as_str().filter(|value| !value.is_empty()) {
+                        message["reasoning"] = json!(raw);
+                    }
+                }
                 out.push(message);
             }
             "tool" => {
@@ -38,7 +83,7 @@ fn convert_messages(rows: &[Value]) -> (String, Vec<Value>) {
             _ => {}
         }
     }
-    (system, out)
+    Ok((system, out))
 }
 
 fn content_text(content: &Value) -> String {
@@ -68,30 +113,302 @@ fn last_user_text(rows: &[Value]) -> String {
     String::new()
 }
 
-/// WPS 灵犀的 tools 不接受 JSON Schema 的数组式 `type`（如 ["string","number"]、["number","null"]），
-/// 会回 HTTP 400 InvalidArgument 参数错误；出站前把数组 type 归一成单个字符串（取第一个非 null）。
-fn sanitize_schema(value: &mut Value) {
+fn value_kind(value: &Value) -> &'static str {
     match value {
+        Value::Null => "null",
+        Value::Bool(_) => "布尔值",
+        Value::Number(_) => "数字",
+        Value::String(_) => "字符串",
+        Value::Array(_) => "数组",
+        Value::Object(_) => "对象",
+    }
+}
+
+fn schema_error(tool_index: usize, tool_name: &str, path: &str, reason: &str) -> Error {
+    let name = if tool_name.is_empty() { String::new() } else { format!(" {tool_name}") };
+    let location = if path.is_empty() { String::new() } else { format!(" -> {path}") };
+    Error::http(400, format!("WPS 灵犀工具[{tool_index}]{name} 参数错误{location}：{reason}"))
+}
+
+fn is_null_schema(value: &Value) -> bool {
+    let Value::Object(map) = value else { return false; };
+    if map.get("const").is_some_and(Value::is_null) {
+        return true;
+    }
+    if let Some(Value::Array(values)) = map.get("enum") {
+        if !values.is_empty() && values.iter().all(Value::is_null) {
+            return true;
+        }
+    }
+    match map.get("type") {
+        Some(Value::String(kind)) => kind == "null",
+        Some(Value::Array(kinds)) => !kinds.is_empty() && kinds.iter().all(|kind| kind.as_str() == Some("null")),
+        _ => false,
+    }
+}
+
+fn resolve_ref<'a>(root: &'a Value, reference: &str) -> Option<&'a Value> {
+    let pointer = reference.strip_prefix('#')?;
+    if pointer.is_empty() {
+        return Some(root);
+    }
+    let pointer = pointer.strip_prefix('/')?;
+    let mut current = root;
+    for raw_part in pointer.split('/') {
+        let part = raw_part.replace("~1", "/").replace("~0", "~");
+        current = match current {
+            Value::Object(map) => map.get(&part)?,
+            Value::Array(items) => items.get(part.parse::<usize>().ok()?)?,
+            _ => return None,
+        };
+    }
+    Some(current)
+}
+
+const MAX_SCHEMA_DEPTH: usize = 64;
+
+/// WPS 灵犀的 tools schema 只接受有限的 JSON Schema 子集：
+/// - 数组式 type 归一成单个非 null 类型
+/// - 可空/单分支 anyOf、oneOf 解包；allOf 合并对象属性
+/// - 本地 $ref 解引用
+/// - parameters 缺 type 时按 properties/items 推断
+/// 其余明确不支持的结构在本地报出具体工具、字段路径和原因，不再把 AIError 当服务异常重试。
+fn normalize_schema(
+    schema: &mut Value,
+    root: &Value,
+    path: &str,
+    depth: usize,
+    tool_index: usize,
+    tool_name: &str,
+) -> Result<()> {
+    if depth > MAX_SCHEMA_DEPTH {
+        return Err(schema_error(tool_index, tool_name, path, "schema 嵌套超过 64 层或存在循环引用"));
+    }
+    match schema {
+        Value::Bool(_) => {
+            return Err(schema_error(tool_index, tool_name, path, "不支持布尔 schema，请改用对象 schema"));
+        }
         Value::Object(map) => {
-            if let Some(Value::Array(types)) = map.get("type") {
-                let chosen = types
-                    .iter()
-                    .filter_map(Value::as_str)
-                    .find(|kind| *kind != "null")
-                    .unwrap_or("string")
-                    .to_string();
+            if let Some(reference) = map.get("$ref").and_then(Value::as_str).map(str::to_string) {
+                let target = resolve_ref(root, &reference).cloned().ok_or_else(|| {
+                    schema_error(tool_index, tool_name, path, &format!("无法解析本地 $ref \"{reference}\""))
+                })?;
+                let siblings: Vec<(String, Value)> = map.iter()
+                    .filter(|(key, _)| key.as_str() != "$ref")
+                    .map(|(key, value)| (key.clone(), value.clone()))
+                    .collect();
+                let mut resolved = target;
+                let resolved_object = resolved.as_object_mut().ok_or_else(|| {
+                    schema_error(tool_index, tool_name, path, "$ref 只能指向对象 schema")
+                })?;
+                for (key, value) in siblings {
+                    resolved_object.entry(key).or_insert(value);
+                }
+                *schema = resolved;
+                return normalize_schema(schema, root, path, depth + 1, tool_index, tool_name);
+            }
+
+            for key in ["anyOf", "oneOf"] {
+                if let Some(value) = map.remove(key) {
+                    let variants = value.as_array().ok_or_else(|| {
+                        schema_error(tool_index, tool_name, &format!("{path}.{key}"), "必须是数组")
+                    })?;
+                    if variants.is_empty() {
+                        return Err(schema_error(tool_index, tool_name, &format!("{path}.{key}"), "不能为空数组"));
+                    }
+                    let chosen = variants.iter().find(|variant| !is_null_schema(variant))
+                        .unwrap_or(&variants[0]);
+                    let mut branch = chosen.clone();
+                    normalize_schema(&mut branch, root, &format!("{path}.{key}"), depth + 1, tool_index, tool_name)?;
+                    let branch_object = branch.as_object().ok_or_else(|| {
+                        schema_error(tool_index, tool_name, &format!("{path}.{key}"), "分支必须是对象 schema")
+                    })?;
+                    for (name, value) in branch_object {
+                        map.entry(name.clone()).or_insert_with(|| value.clone());
+                    }
+                }
+            }
+
+            if let Some(value) = map.remove("allOf") {
+                let branches = value.as_array().ok_or_else(|| {
+                    schema_error(tool_index, tool_name, &format!("{path}.allOf"), "必须是数组")
+                })?;
+                if branches.is_empty() {
+                    return Err(schema_error(tool_index, tool_name, &format!("{path}.allOf"), "不能为空数组"));
+                }
+                for (branch_index, raw_branch) in branches.iter().enumerate() {
+                    let mut branch = raw_branch.clone();
+                    normalize_schema(&mut branch, root, &format!("{path}.allOf[{branch_index}]"), depth + 1, tool_index, tool_name)?;
+                    let branch_object = branch.as_object().ok_or_else(|| {
+                        schema_error(tool_index, tool_name, &format!("{path}.allOf[{branch_index}]"), "分支必须是对象 schema")
+                    })?;
+                    if let Some(branch_properties) = branch_object.get("properties").and_then(Value::as_object) {
+                        let target = map.entry("properties".to_string()).or_insert_with(|| json!({}));
+                        let properties = target.as_object_mut().ok_or_else(|| {
+                            schema_error(tool_index, tool_name, &format!("{path}.properties"), "必须是对象")
+                        })?;
+                        for (name, value) in branch_properties {
+                            properties.entry(name.clone()).or_insert_with(|| value.clone());
+                        }
+                    }
+                    if let Some(branch_required) = branch_object.get("required").and_then(Value::as_array) {
+                        let target = map.entry("required".to_string()).or_insert_with(|| json!([]));
+                        let required = target.as_array_mut().ok_or_else(|| {
+                            schema_error(tool_index, tool_name, &format!("{path}.required"), "必须是数组")
+                        })?;
+                        for item in branch_required {
+                            if let Some(name) = item.as_str() {
+                                if !required.iter().any(|existing| existing.as_str() == Some(name)) {
+                                    required.push(json!(name));
+                                }
+                            }
+                        }
+                    }
+                    for (name, value) in branch_object {
+                        if name != "properties" && name != "required" {
+                            map.entry(name.clone()).or_insert_with(|| value.clone());
+                        }
+                    }
+                }
+            }
+
+            if let Some(Value::Array(types)) = map.get("type").cloned() {
+                let chosen = types.iter().filter_map(Value::as_str)
+                    .find(|kind| *kind != "null").unwrap_or("string").to_string();
                 map.insert("type".to_string(), json!(chosen));
             }
-            for (_, child) in map.iter_mut() {
-                sanitize_schema(child);
+
+            if !map.contains_key("type") {
+                let inferred = if map.contains_key("properties") || map.contains_key("required")
+                    || map.contains_key("additionalProperties") {
+                    Some("object")
+                } else if map.contains_key("items") {
+                    Some("array")
+                } else {
+                    None
+                };
+                if let Some(kind) = inferred {
+                    map.insert("type".to_string(), json!(kind));
+                }
+            }
+
+            if matches!(map.get("items"), Some(Value::Array(_))) {
+                return Err(schema_error(
+                    tool_index, tool_name, &format!("{path}.items"),
+                    "不支持元组式 items 数组，请改成单个 items schema",
+                ));
+            }
+
+            for key in ["properties", "patternProperties", "dependentSchemas"] {
+                if let Some(Value::Object(children)) = map.get_mut(key) {
+                    for (name, child) in children.iter_mut() {
+                        normalize_schema(child, root, &format!("{path}.{key}.{name}"), depth + 1, tool_index, tool_name)?;
+                    }
+                }
+            }
+
+            for key in ["not", "if", "then", "else", "contains", "propertyNames", "additionalProperties"] {
+                if let Some(child) = map.get_mut(key) {
+                    if child.is_boolean() {
+                        if key == "additionalProperties" {
+                            continue;
+                        }
+                        return Err(schema_error(
+                            tool_index, tool_name, &format!("{path}.{key}"),
+                            "不支持布尔 schema，请改用对象 schema",
+                        ));
+                    }
+                    normalize_schema(child, root, &format!("{path}.{key}"), depth + 1, tool_index, tool_name)?;
+                }
+            }
+
+            if let Some(child) = map.get_mut("items") {
+                normalize_schema(child, root, &format!("{path}.items"), depth + 1, tool_index, tool_name)?;
             }
         }
-        Value::Array(items) => {
-            for item in items.iter_mut() {
-                sanitize_schema(item);
+        Value::Array(_) => {
+            return Err(schema_error(tool_index, tool_name, path, "schema 必须是对象，不能是数组"));
+        }
+        _ => {
+            return Err(schema_error(tool_index, tool_name, path, &format!("schema 必须是对象（当前是{}）", value_kind(schema))));
+        }
+    }
+    Ok(())
+}
+
+fn prepare_tools(tools: &Value) -> Result<Value> {
+    let list = tools.as_array().ok_or_else(|| Error::http(400, "WPS 灵犀 tools 必须是数组"))?;
+    let mut out = Vec::with_capacity(list.len());
+    for (index, raw_tool) in list.iter().enumerate() {
+        let raw_object = raw_tool.as_object().ok_or_else(|| {
+            schema_error(index, "", "tools", "工具必须是对象")
+        })?;
+        let mut tool = raw_tool.clone();
+        let name = raw_object.get("function").and_then(|function| function["name"].as_str())
+            .unwrap_or("").trim().to_string();
+        if let Some(kind) = raw_object.get("type").and_then(Value::as_str) {
+            if kind != "function" {
+                return Err(schema_error(index, &name, "type", &format!(
+                    "只支持 function，当前是 {kind}"
+                )));
+            }
+        } else {
+            tool["type"] = json!("function");
+        }
+        let function = tool.get_mut("function").and_then(Value::as_object_mut).ok_or_else(|| {
+            schema_error(index, &name, "function", "缺少 function 对象")
+        })?;
+        let function_name = function.get("name").and_then(Value::as_str)
+            .map(str::trim).unwrap_or("").to_string();
+        if function_name.is_empty() {
+            return Err(schema_error(index, &name, "function.name", "必须是非空字符串"));
+        }
+        match function.get_mut("parameters") {
+            None | Some(Value::Null) => {
+                function.insert("parameters".to_string(), json!({ "type": "object", "properties": {} }));
+            }
+            Some(Value::Object(map)) if map.is_empty() => {
+                function.insert("parameters".to_string(), json!({ "type": "object", "properties": {} }));
+            }
+            Some(Value::Object(_)) => {}
+            Some(other) => {
+                return Err(schema_error(index, &function_name, "parameters",
+                    &format!("必须是对象（当前是{}）", value_kind(other))));
             }
         }
-        _ => {}
+        let mut parameters = function.get("parameters").cloned().unwrap_or_else(|| json!({}));
+        let root = parameters.clone();
+        normalize_schema(&mut parameters, &root, "parameters", 0, index, &function_name)?;
+        if parameters.get("type").and_then(Value::as_str) != Some("object") {
+            let actual = parameters.get("type").and_then(Value::as_str).unwrap_or("缺失");
+            return Err(schema_error(index, &function_name, "parameters.type",
+                &format!("必须是 object（当前是 {actual}）")));
+        }
+        if let Some(map) = parameters.as_object_mut() {
+            map.remove("$defs");
+            map.remove("definitions");
+        }
+        function.insert("parameters".to_string(), parameters);
+        out.push(tool);
+    }
+    Ok(json!(out))
+}
+
+fn validate_tool_choice(body: &Value) -> Result<Option<Value>> {
+    let Some(value) = body.get("tool_choice").filter(|value| !value.is_null()) else {
+        return Ok(None);
+    };
+    match value {
+        Value::String(choice) if matches!(choice.as_str(), "auto" | "none" | "required") => {
+            Ok(Some(value.clone()))
+        }
+        Value::String(choice) => Err(Error::http(400, format!(
+            "WPS 灵犀 tool_choice 不支持 \"{choice}\"（仅支持 auto/none/required）"
+        ))),
+        Value::Object(_) => Err(Error::http(400,
+            "WPS 灵犀 tool_choice 不支持对象式指定函数（仅支持 auto/none/required）")),
+        _ => Err(Error::http(400,
+            "WPS 灵犀 tool_choice 必须是 auto/none/required 字符串")),
     }
 }
 
@@ -112,7 +429,50 @@ fn uuid_from(hex: &str) -> String {
     }
 }
 
-fn post_json(credentials: &credentials::Credentials, path: &str, body: &Value) -> Result<Value> {
+fn wps_error_parts(text: &str) -> (Option<String>, Option<String>) {
+    let Ok(value) = serde_json::from_str::<Value>(text.trim()) else {
+        let snippet = short_detail(text);
+        return (None, if snippet.is_empty() { None } else { Some(snippet) });
+    };
+    let code = value.get("code").and_then(Value::as_str)
+        .or_else(|| value.get("result").and_then(Value::as_str))
+        .or_else(|| value.get("error").and_then(|error| error.get("code")).and_then(Value::as_str))
+        .map(str::trim).filter(|value| !value.is_empty()).map(str::to_string);
+    let message = value.get("hint").and_then(Value::as_str)
+        .or_else(|| value.get("message").and_then(Value::as_str))
+        .or_else(|| value.get("msg").and_then(Value::as_str))
+        .or_else(|| value.get("error").and_then(|error| error.get("message")).and_then(Value::as_str))
+        .map(str::trim).filter(|value| !value.is_empty()).map(str::to_string);
+    (code, message)
+}
+
+fn wps_http_error(stage: &str, status: u16, text: &str) -> Error {
+    let (code, message) = wps_error_parts(text);
+    let detail = match (&code, &message) {
+        (Some(code), Some(message)) if code == message => code.clone(),
+        (Some(code), Some(message)) => format!("{code}：{message}"),
+        (Some(code), None) => code.clone(),
+        (None, Some(message)) => message.clone(),
+        (None, None) => format!("HTTP {status}"),
+    };
+    let lower = code.as_deref().unwrap_or("").to_ascii_lowercase();
+    let (mapped_status, category) = if status == 401 || lower.contains("unauthorized") {
+        (401u16, "登录已失效")
+    } else if status == 403 {
+        (403u16, "无权限")
+    } else if status == 429 {
+        (429u16, "请求过于频繁")
+    } else if status == 400 || lower.contains("invalidargument") {
+        (400u16, "请求参数错误")
+    } else if status >= 500 {
+        (status, "上游服务异常")
+    } else {
+        (502u16, "请求失败")
+    };
+    Error::http(mapped_status, format!("WPS 灵犀{stage}：{category}（{detail}）"))
+}
+
+fn post_json(credentials: &credentials::Credentials, path: &str, body: &Value, stage: &str) -> Result<Value> {
     let url = format!("{}{}", endpoints::BASE, path);
     let headers = json!({
         "content-type": "application/json",
@@ -123,22 +483,23 @@ fn post_json(credentials: &credentials::Credentials, path: &str, body: &Value) -
         "b3": "0",
     });
     let response = http::open_timeout("POST", &url, headers, Some(body), 30_000u64)
-        .map_err(|e| Error::http(502, format!("WPS 灵犀前置请求失败：{}", e.message)))?;
+        .map_err(|e| Error::http(502, format!("WPS 灵犀{stage}请求失败：{}", e.message)))?;
     let status = response.status;
     let bytes = response.bytes(2 * 1024 * 1024).unwrap_or_default();
     if status != 200 {
-        return Err(Error::http(502, format!("WPS 灵犀前置请求返回 HTTP {status}：{}",
-            String::from_utf8_lossy(&bytes).chars().take(200).collect::<String>())));
+        return Err(wps_http_error(stage, status, &String::from_utf8_lossy(&bytes)));
     }
-    serde_json::from_slice(&bytes).map_err(|_| Error::http(502, "WPS 灵犀前置请求不是有效 JSON"))
+    serde_json::from_slice(&bytes).map_err(|_| Error::http(502, format!(
+        "WPS 灵犀{stage}返回非 JSON：{}", short_detail(&String::from_utf8_lossy(&bytes))
+    )))
 }
 
 /// 建会话：POST /api/aioffice/v1/cowork/sessions
 fn create_session(credentials: &credentials::Credentials) -> Result<String> {
     let value = post_json(credentials, endpoints::COWORK_SESSIONS_PATH,
-        &json!({ "session_type": "cowork_client", "agent_version": 2 }))?;
+        &json!({ "session_type": "cowork_client", "agent_version": 2 }), "创建会话")?;
     value["data"]["session_id"].as_str().map(str::to_string)
-        .ok_or_else(|| Error::http(502, "WPS 灵犀建会话没有返回 session_id"))
+        .ok_or_else(|| Error::http(502, "WPS 灵犀创建会话响应缺少 data.session_id"))
 }
 
 const STICKY_KEY: &str = "wps-lingxi.session";
@@ -217,9 +578,9 @@ fn create_run(credentials: &credentials::Credentials, session_id: &str, model: &
         },
         "client_type": "lingxi_claw",
     });
-    let value = post_json(credentials, endpoints::CREDITS_RUNS_PATH, &body)?;
+    let value = post_json(credentials, endpoints::CREDITS_RUNS_PATH, &body, "创建 run")?;
     value["data"]["run_id"].as_str().map(str::to_string)
-        .ok_or_else(|| Error::http(502, "WPS 灵犀建 run 没有返回 run_id"))
+        .ok_or_else(|| Error::http(502, "WPS 灵犀创建 run 响应缺少 data.run_id"))
 }
 
 /// 登记执行状态：PUT /api/public/v1/sessions/{sid}/execution_status（照客户端调两次）。
@@ -240,16 +601,68 @@ fn execution_status(credentials: &credentials::Credentials, session_id: &str, ru
     let response = http::open_timeout("PUT", &url, headers.clone(), Some(&first), 20_000u64)
         .map_err(|e| Error::http(502, format!("WPS 灵犀登记执行状态失败：{}", e.message)))?;
     if response.status != 200 {
-        return Err(Error::http(502, format!("WPS 灵犀登记执行状态返回 HTTP {}", response.status)));
+        let status = response.status;
+        let bytes = response.bytes(64 * 1024).unwrap_or_default();
+        return Err(wps_http_error("登记执行状态", status, &String::from_utf8_lossy(&bytes)));
     }
     let second = json!({ "group_id": run_id, "status": "running", "run_token": run_id,
         "device_id": device_id, "lease_seconds": 90 });
     let response = http::open_timeout("PUT", &url, headers, Some(&second), 20_000u64)
         .map_err(|e| Error::http(502, format!("WPS 灵犀登记执行状态失败：{}", e.message)))?;
     if response.status != 200 {
-        return Err(Error::http(502, format!("WPS 灵犀登记执行状态返回 HTTP {}", response.status)));
+        let status = response.status;
+        let bytes = response.bytes(64 * 1024).unwrap_or_default();
+        return Err(wps_http_error("登记执行状态", status, &String::from_utf8_lossy(&bytes)));
     }
     Ok(())
+}
+
+fn split_model_suffix(raw: &str) -> (String, Option<String>) {
+    let model = raw.trim();
+    for suffix in ["(low)", "(high)", "(max)"] {
+        if let Some(base) = model.strip_suffix(suffix) {
+            let base = base.trim();
+            if !base.is_empty() {
+                return (base.to_string(), Some(suffix[1..suffix.len() - 1].to_string()));
+            }
+        }
+    }
+    (model.to_string(), None)
+}
+
+fn requested_effort(body: &Value) -> Result<Option<String>> {
+    let value = body.get("reasoning_effort").filter(|value| !value.is_null())
+        .or_else(|| body.get("reasoning").filter(|value| !value.is_null()));
+    let Some(value) = value else { return Ok(None); };
+    let raw = value.as_str().ok_or_else(|| {
+        Error::http(400, format!("WPS 灵犀 reasoning_effort 必须是字符串（当前是{}）", value_kind(value)))
+    })?.trim();
+    if raw.is_empty() {
+        return Ok(None);
+    }
+    let normalized = match raw.to_ascii_lowercase().as_str() {
+        "low" | "medium" => "low",
+        "high" => "high",
+        "max" => "max",
+        _ => return Err(Error::http(400, format!(
+            "WPS 灵犀 reasoning_effort 不支持 \"{raw}\"（仅支持 low/medium/high/max）"
+        ))),
+    };
+    Ok(Some(normalized.to_string()))
+}
+
+fn requested_max_tokens(body: &Value) -> Result<i64> {
+    for key in ["max_tokens", "max_completion_tokens"] {
+        let Some(value) = body.get(key).filter(|value| !value.is_null()) else { continue; };
+        let number = value.as_i64().ok_or_else(|| Error::http(400, format!(
+            "WPS 灵犀 {key} 必须是正整数（当前是{}）", value_kind(value)
+        )))?;
+        if number <= 0 {
+            return Err(Error::http(400, format!("WPS 灵犀 {key} 必须大于 0")));
+        }
+        return Ok(number);
+    }
+    Ok(65536)
 }
 
 pub fn forward(params: &Value) -> Result<Value> {
@@ -259,14 +672,20 @@ pub fn forward(params: &Value) -> Result<Value> {
         .ok_or_else(|| Error::http(400, "WPS 灵犀对话参数缺少 body"))?;
     let credentials = credentials::current()?;
 
-    let model = body["model"].as_str().unwrap_or("").trim().to_string();
-    if model.is_empty() {
+    let raw_model = body["model"].as_str().unwrap_or("").trim();
+    if raw_model.is_empty() {
         return Err(Error::http(400, "WPS 灵犀对话缺少 model"));
     }
+    let (model, suffix_effort) = split_model_suffix(raw_model);
+    let effort = match requested_effort(body)? {
+        Some(effort) => effort,
+        None => suffix_effort.unwrap_or_else(|| "low".to_string()),
+    };
+    let max_tokens = requested_max_tokens(body)?;
 
     let rows = body["messages"].as_array()
         .ok_or_else(|| Error::http(400, "WPS 灵犀对话缺少 messages 数组"))?;
-    let (system, mut wps_messages) = convert_messages(rows);
+    let (system, mut wps_messages) = convert_messages(rows)?;
     if wps_messages.is_empty() {
         return Err(Error::http(400, "WPS 灵犀对话没有可发送的消息"));
     }
@@ -277,13 +696,6 @@ pub fn forward(params: &Value) -> Result<Value> {
             last_msg["content"] = json!(format!("<client_ingress>native</client_ingress>\n{content}"));
         }
     }
-
-    let effort = body["reasoning_effort"].as_str()
-        .or_else(|| body["reasoning"].as_str())
-        .map(str::trim)
-        .filter(|s| !s.is_empty())
-        .unwrap_or("low");
-    let max_tokens = body["max_tokens"].as_i64().filter(|v| *v > 0).unwrap_or(65536);
 
     // 不塞 WPS 灵犀官方系统提示词；只用调用方自己的 system 消息（可为空）
     let context = system.trim().to_string();
@@ -297,13 +709,16 @@ pub fn forward(params: &Value) -> Result<Value> {
         "llm_arguments": { "reasoning_effort": effort },
         "reasoning_effort": effort,
     });
-    if let Some(tools) = body.get("tools").filter(|tools| tools.as_array().is_some_and(|list| !list.is_empty())) {
-        let mut sanitized = tools.clone();
-        sanitize_schema(&mut sanitized);
-        wps_body["tools"] = sanitized;
+    match body.get("tools") {
+        None | Some(Value::Null) => {}
+        Some(Value::Array(list)) if list.is_empty() => {}
+        Some(Value::Array(_)) => {
+            wps_body["tools"] = prepare_tools(&body["tools"])?;
+        }
+        Some(_) => return Err(Error::http(400, "WPS 灵犀 tools 必须是数组")),
     }
-    if let Some(tool_choice) = body.get("tool_choice").filter(|value| !value.is_null()) {
-        wps_body["tool_choice"] = tool_choice.clone();
+    if let Some(tool_choice) = validate_tool_choice(body)? {
+        wps_body["tool_choice"] = tool_choice;
     }
     let last = last_user_text(rows);
     if !last.trim().is_empty() {
@@ -365,20 +780,24 @@ pub fn forward(params: &Value) -> Result<Value> {
             let status = response.status;
             let bytes = response.bytes(64 * 1024).unwrap_or_default();
             let text = String::from_utf8_lossy(&bytes).to_string();
-            let trimmed: String = text.chars().take(200).collect();
             if !session_retried && session_invalid(&text) {
                 session_retried = true;
                 force_new_session = true;
                 continue;
             }
-            return Err(Error::http(502, format!("WPS 灵犀对话返回 HTTP {status}：{trimmed}")));
+            return Err(wps_http_error("对话", status, &text));
         }
 
         let mut output = Output::new(&model);
         let result = stream_response(response, &mut output);
         match result {
-            Ok((usage, tool_call)) => {
-                output.finish(if tool_call { "tool_calls" } else { "stop" }, usage)?;
+            Ok((usage, tool_call, finish_reason)) => {
+                let reason = if finish_reason.trim().is_empty() {
+                    if tool_call { "tool_calls" } else { "stop" }
+                } else {
+                    finish_reason.trim()
+                };
+                output.finish(reason, usage)?;
                 return Ok(json!({ "completed": true }));
             }
             Err(error) => {
@@ -481,7 +900,7 @@ fn raw_preview(bytes: &[u8]) -> String {
     short_detail(&String::from_utf8_lossy(bytes))
 }
 
-fn stream_response(mut response: http::Response, output: &mut Output) -> Result<(Option<Value>, bool)> {
+fn stream_response(mut response: http::Response, output: &mut Output) -> Result<(Option<Value>, bool, String)> {
     let mut decoder = sdk::sse::SseDecoder::default();
     let mut prev_text = String::new();
     let mut prev_reasoning = String::new();
@@ -489,6 +908,7 @@ fn stream_response(mut response: http::Response, output: &mut Output) -> Result<
     let mut frames = 0usize;
     let mut saw_tool_call = false;
     let mut saw_output = false;
+    let mut finish_reason = String::new();
     let mut raw = Vec::with_capacity(4096);
 
     while let Some(chunk) = response.read().map_err(|e| Error::http(502, format!("WPS 灵犀流读取失败：{}", e.message)))? {
@@ -502,11 +922,11 @@ fn stream_response(mut response: http::Response, output: &mut Output) -> Result<
             if data == "[DONE]" {
                 if !saw_output {
                     return Err(Error::http(502, format!(
-                        "WPS 灵犀 SSE 在输出任何内容前结束（响应片段：{}）",
-                        raw_preview(&raw)
+                        "WPS 灵犀提前结束且没有任何输出（finish_reason={}）",
+                        if finish_reason.is_empty() { "未知" } else { finish_reason.as_str() }
                     )));
                 }
-                return Ok((usage, saw_tool_call));
+                return Ok((usage, saw_tool_call, finish_reason));
             }
             let Ok(frame) = serde_json::from_str::<Value>(data) else { continue };
             frames += 1;
@@ -516,6 +936,9 @@ fn stream_response(mut response: http::Response, output: &mut Output) -> Result<
             if let Some(u) = usage_of(&frame) { usage = Some(u); }
             let Some(choices) = frame["choices"].as_array() else { continue };
             for choice in choices {
+                if let Some(reason) = choice["finish_reason"].as_str().map(str::trim).filter(|reason| !reason.is_empty()) {
+                    finish_reason = reason.to_string();
+                }
                 let text = choice["text"].as_str().unwrap_or("");
                 if !text.is_empty() {
                     if text.starts_with(&prev_text) && text.len() > prev_text.len() {
@@ -581,13 +1004,19 @@ fn stream_response(mut response: http::Response, output: &mut Output) -> Result<
             }
         }
     }
-    if frames == 0 || !saw_output {
+    if frames == 0 {
         return Err(Error::http(502, format!(
-            "WPS 灵犀 SSE 流结束但没有有效输出（响应片段：{}）",
+            "WPS 灵犀返回空响应（不是有效 SSE）：{}",
             raw_preview(&raw)
         )));
     }
-    Ok((usage, saw_tool_call))
+    if !saw_output {
+        return Err(Error::http(502, format!(
+            "WPS 灵犀返回空内容（finish_reason={}）",
+            if finish_reason.is_empty() { "未知" } else { finish_reason.as_str() }
+        )));
+    }
+    Ok((usage, saw_tool_call, finish_reason))
 }
 
 fn usage_of(frame: &Value) -> Option<Value> {
@@ -662,5 +1091,170 @@ mod tests {
         assert!(is_ai_service_error(&error));
         let compact = compact_ai_error(error, true);
         assert_eq!(compact.message, "AIError：AI服务异常（已重试1次）");
+    }
+
+    #[test]
+    fn keeps_assistant_reasoning_in_history() {
+        let (_system, messages) = convert_messages(&[
+            json!({ "role": "user", "content": "go" }),
+            json!({
+                "role": "assistant",
+                "content": "",
+                "reasoning_content": "先想一下",
+                "reasoning": "先想一下",
+                "tool_calls": [{ "id": "call_a", "type": "function",
+                    "function": { "name": "read", "arguments": "{}" } }]
+            }),
+            json!({ "role": "assistant", "content": "答案",
+                "reasoning_content": "再核对", "reasoning": "再核对" })
+        ]).unwrap();
+        assert_eq!(messages[1]["reasoning_content"], "先想一下");
+        assert_eq!(messages[1]["reasoning"], "先想一下");
+        assert_eq!(messages[2]["reasoning_content"], "再核对");
+        assert_eq!(messages[2]["reasoning"], "再核对");
+    }
+
+    fn tool_schema(parameters: Value) -> Value {
+        json!([{
+            "type": "function",
+            "function": { "name": "probe", "description": "测试", "parameters": parameters }
+        }])
+    }
+
+    #[test]
+    fn normalizes_supported_tool_schema_variants() {
+        let tools = tool_schema(json!({
+            "properties": {
+                "city": { "type": ["string", "null"], "description": "城市" },
+                "mode": { "anyOf": [{ "type": "null" }, { "type": "string", "enum": ["a", "b"] }] },
+                "kind": { "oneOf": [{ "type": "string" }] },
+                "item": { "$ref": "#/$defs/Item" },
+                "both": { "allOf": [
+                    { "type": "object", "properties": { "a": { "type": "string" } }, "required": ["a"] },
+                    { "type": "object", "properties": { "b": { "type": "number" } }, "required": ["b"] }
+                ] }
+            },
+            "$defs": { "Item": { "type": "object", "properties": { "id": { "type": "integer" } } } }
+        }));
+        let prepared = prepare_tools(&tools).unwrap();
+        let parameters = &prepared[0]["function"]["parameters"];
+        assert_eq!(parameters["type"], "object");
+        assert_eq!(parameters["properties"]["city"]["type"], "string");
+        assert_eq!(parameters["properties"]["mode"]["type"], "string");
+        assert!(parameters["properties"]["mode"].get("anyOf").is_none());
+        assert_eq!(parameters["properties"]["kind"]["type"], "string");
+        assert_eq!(parameters["properties"]["item"]["type"], "object");
+        assert_eq!(parameters["properties"]["item"]["properties"]["id"]["type"], "integer");
+        assert_eq!(parameters["properties"]["both"]["type"], "object");
+        assert_eq!(parameters["properties"]["both"]["properties"]["b"]["type"], "number");
+        assert!(parameters.get("$defs").is_none());
+    }
+
+    #[test]
+    fn fills_missing_tool_parameters_and_type() {
+        let tools = json!([
+            { "type": "function", "function": { "name": "noop" } },
+            { "function": { "name": "opts", "parameters": { "properties": { "x": { "type": "string" } } } } }
+        ]);
+        let prepared = prepare_tools(&tools).unwrap();
+        assert_eq!(prepared[0]["type"], "function");
+        assert_eq!(prepared[0]["function"]["parameters"]["type"], "object");
+        assert!(prepared[0]["function"]["parameters"]["properties"].as_object().unwrap().is_empty());
+        assert_eq!(prepared[1]["type"], "function");
+        assert_eq!(prepared[1]["function"]["parameters"]["type"], "object");
+        assert_eq!(prepared[1]["function"]["parameters"]["properties"]["x"]["type"], "string");
+    }
+
+    #[test]
+    fn rejects_unsupported_tool_shapes_with_paths() {
+        let tuple = tool_schema(json!({
+            "type": "object",
+            "properties": { "pair": { "type": "array", "items": [{ "type": "string" }] } }
+        }));
+        let err = prepare_tools(&tuple).unwrap_err();
+        assert_eq!(err.status, Some(400));
+        assert!(err.message.contains("工具[0] probe"));
+        assert!(err.message.contains("parameters.properties.pair.items"));
+        assert!(err.message.contains("元组"));
+
+        let boolean = tool_schema(json!({
+            "type": "object",
+            "properties": { "flag": true }
+        }));
+        let err = prepare_tools(&boolean).unwrap_err();
+        assert!(err.message.contains("parameters.properties.flag"));
+        assert!(err.message.contains("布尔 schema"));
+
+        let bad_type = json!([{
+            "type": "web_search",
+            "function": { "name": "probe", "parameters": { "type": "object", "properties": {} } }
+        }]);
+        let err = prepare_tools(&bad_type).unwrap_err();
+        assert!(err.message.contains("只支持 function"));
+    }
+
+    #[test]
+    fn validates_tool_choice_values() {
+        assert!(validate_tool_choice(&json!({ "tool_choice": "auto" })).unwrap().is_some());
+        assert!(validate_tool_choice(&json!({ "tool_choice": "none" })).unwrap().is_some());
+        assert!(validate_tool_choice(&json!({ "tool_choice": "required" })).unwrap().is_some());
+        let err = validate_tool_choice(&json!({ "tool_choice": { "type": "function" } })).unwrap_err();
+        assert_eq!(err.status, Some(400));
+        assert!(err.message.contains("对象式"));
+        let err = validate_tool_choice(&json!({ "tool_choice": "get_weather" })).unwrap_err();
+        assert!(err.message.contains("get_weather"));
+        assert!(err.message.contains("auto/none/required"));
+    }
+
+    #[test]
+    fn stringifies_assistant_tool_call_arguments() {
+        let (_system, messages) = convert_messages(&[
+            json!({ "role": "user", "content": "go" }),
+            json!({
+                "role": "assistant", "content": "",
+                "tool_calls": [{
+                    "id": "call_a", "type": "function",
+                    "function": { "name": "read", "arguments": { "path": "a.txt" } }
+                }]
+            })
+        ]).unwrap();
+        assert_eq!(messages[1]["tool_calls"][0]["function"]["arguments"], "{\"path\":\"a.txt\"}");
+    }
+
+    #[test]
+    fn classifies_upstream_http_errors() {
+        let unauthorized = wps_http_error("对话", 401,
+            "{\"code\":\"UserUnauthorized\",\"message\":\"用户无权限\"}");
+        assert_eq!(unauthorized.status, Some(401));
+        assert!(unauthorized.message.contains("登录已失效"));
+        assert!(unauthorized.message.contains("UserUnauthorized：用户无权限"));
+
+        let invalid = wps_http_error("创建 run", 400,
+            "{\"hint\":\"参数错误\",\"msg\":\"服务异常，请稍后重试或联系客服（40001）\",\"result\":\"InvalidArgument\",\"v7code\":400000007}");
+        assert_eq!(invalid.status, Some(400));
+        assert_eq!(invalid.message, "WPS 灵犀创建 run：请求参数错误（InvalidArgument：参数错误）");
+
+        let missing = wps_http_error("对话", 500, "{\"code\":\"SQLNoRows\",\"message\":\"数据不存在\"}");
+        assert_eq!(missing.status, Some(500));
+        assert!(missing.message.contains("上游服务异常"));
+        assert!(missing.message.contains("SQLNoRows：数据不存在"));
+    }
+
+    #[test]
+    fn parses_model_suffix_effort_and_token_limits() {
+        assert_eq!(
+            split_model_suffix("deepseek-v4.1-flash-1214(max)"),
+            ("deepseek-v4.1-flash-1214".to_string(), Some("max".to_string()))
+        );
+        assert_eq!(
+            split_model_suffix("deepseek-v4.1-flash-1214"),
+            ("deepseek-v4.1-flash-1214".to_string(), None)
+        );
+        assert_eq!(requested_effort(&json!({ "reasoning_effort": "medium" })).unwrap(), Some("low".to_string()));
+        assert_eq!(requested_effort(&json!({ "reasoning_effort": "HIGH" })).unwrap(), Some("high".to_string()));
+        assert!(requested_effort(&json!({ "reasoning_effort": "none" })).is_err());
+        assert_eq!(requested_max_tokens(&json!({})).unwrap(), 65536);
+        assert_eq!(requested_max_tokens(&json!({ "max_completion_tokens": 123 })).unwrap(), 123);
+        assert!(requested_max_tokens(&json!({ "max_tokens": 0 })).is_err());
     }
 }
