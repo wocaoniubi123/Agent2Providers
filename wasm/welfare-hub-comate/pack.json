@@ -1,0 +1,22 @@
+{
+  "id": "welfare-hub-comate",
+  "name": "AI 福利社 · WPS CoMate",
+  "description": "接入 WPS CoMate 智点账号：粘贴浏览器 Cookie 里的 wps_sid 即可登录，支持模型目录与智点余额查询。",
+  "version": "0.1.4",
+  "protocol": 1,
+  "license": "AGPL-3.0-only",
+  "provider_category": "agent",
+  "providers": [
+    {
+      "id": "comate",
+      "label": "WPS CoMate",
+      "order": 41,
+      "default_enabled": true
+    }
+  ],
+  "entry": {
+    "wasm32-unknown-unknown": "welfare-hub-comate.wasm"
+  },
+  "icons": "assets",
+  "homepage": "https://github.com/Zeq-Liu/welfare-hub-comate"
+}

@@ -493,6 +493,14 @@ dependencies = [
 ]
 
 [[package]]
+name = "agent2api-wasm-welfare-hub-comate"
+version = "0.1.4"
+dependencies = [
+ "agent2api-wasm-sdk",
+ "serde_json",
+]
+
+[[package]]
 name = "agent2api-wasm-workbuddy"
 version = "0.1.8"
 dependencies = [
