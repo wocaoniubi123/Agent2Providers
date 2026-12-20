@@ -7,7 +7,7 @@
     "catalog.v1", "catalog.accounts.v1", "chat.stream.v1",
     "login.forms.v1", "errors.v1"
   ],
-  "origins": ["https://comate.wps.cn"],
+  "origins": ["https://comate.wps.cn", "https://account.wps.cn", "https://plus.wps.cn"],
   "memory_mib": 128,
   "concurrency": 8
 }

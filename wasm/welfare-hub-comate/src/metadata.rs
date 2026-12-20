@@ -16,8 +16,8 @@ pub fn info() -> Value {
             "refresh": false,
             "model_refresh": true,
             "usage": true,
-            "checkin": false,
-            "claims": false,
+            "checkin": true,
+            "claims": true,
             "web_login": false,
             "sse_model_rewrite": false,
             "sse_strip_newline_chunks": false,
@@ -27,17 +27,38 @@ pub fn info() -> Value {
             "supports_default_model": false,
             "env_credentials": false
         },
-        "login_methods": [{
-            "kind": "token",
-            "label": "WPS SID",
-            "placeholder": "浏览器登录 comate.wps.cn 后，从请求 Cookie 里复制 wps_sid 的值",
-            "extra_fields": []
-        }],
+        "login_methods": [
+            {
+                "kind": "token",
+                "label": "WPS SID",
+                "placeholder": "浏览器登录 comate.wps.cn 后，从请求 Cookie 里复制 wps_sid 的值",
+                "extra_fields": []
+            },
+            {
+                "kind": "token",
+                "label": "导入凭据文件",
+                "placeholder": "粘贴 wps_sid 或 cookie 串 / JSON",
+                "extra_fields": [{
+                    "key": "credentialJson",
+                    "label": "凭据内容",
+                    "placeholder": "wps_sid=...; uid=... 或 {\"wpsSid\":\"...\"}",
+                    "optional": false,
+                    "multiline": true
+                }]
+            }
+        ],
         "account_features": {
             "usage": true,
             "credit_detail": true,
             "identifier": ["userId"],
             "expiry": []
+        },
+        "checkin": {
+            "description": "WPS CoMate 福利与任务：每日签到 + 新手任务（可一键完成并领取）",
+            "daily": true,
+            "modes": ["checkin"],
+            "onboarding": true,
+            "growth": false
         },
         "default_models": models::fallback(),
         // ── 拒答标记（握手字段）───────────────────────────────────────

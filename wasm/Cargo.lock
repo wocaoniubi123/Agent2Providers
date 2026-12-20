@@ -497,6 +497,7 @@ name = "agent2api-wasm-welfare-hub-comate"
 version = "0.1.4"
 dependencies = [
  "agent2api-wasm-sdk",
+ "base64",
  "serde_json",
 ]
 

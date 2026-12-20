@@ -17,8 +17,10 @@ mod errors;
 mod login;
 mod metadata;
 mod models;
+mod rewards;
 mod token;
 mod usage;
+mod users;
 
 use agent2api_wasm_sdk::{self as sdk, json, Error, Result, Value};
 
@@ -54,6 +56,9 @@ fn handle(method: &str, params: Value) -> Result<Value> {
         "models.list" => models::list(&params),
         "models.refresh" => models::refresh(&params),
         "usage.query" => usage::query(),
+        "checkin.claim" => rewards::checkin_claim(),
+        "claim.status" => rewards::status(),
+        "claim" => rewards::claim_all(),
 
         "conversation" => {
             chat::forward(params)?;

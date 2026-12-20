@@ -31,9 +31,142 @@ fn cn(value: f64) -> String {
     }
 }
 
+/// 额度数值：优先 precision 字符串（已换算好的「点」），否则原值 / 1000（上游是千分位整数）。
+fn amount(item: &Value, key: &str) -> f64 {
+    if let Some(precision) = item.get("precision").and_then(|p| p.get(key)) {
+        let text = precision.as_str().map(str::trim).unwrap_or("");
+        if !text.is_empty() {
+            if let Ok(value) = text.parse::<f64>() {
+                return value.max(0.0);
+            }
+        }
+        let value = number(Some(precision));
+        if value > 0.0 {
+            return value;
+        }
+    }
+    number(item.get(key)).max(0.0) / 1000.0
+}
+
+fn round2(value: f64) -> f64 {
+    (value * 100.0).round() / 100.0
+}
+
+/// 额度显示：699.28 → "699.28"，700 → "700"（cn() 走整数会把小数抹掉，这里不能用它）。
+fn fmt_points(value: f64) -> String {
+    let text = format!("{value:.2}");
+    let text = text.trim_end_matches('0').trim_end_matches('.').to_string();
+    if text.is_empty() || text == "-0" {
+        "0".to_string()
+    } else {
+        text
+    }
+}
+
+/// entity/quota → usage.query 报告（个人额度：order=付费，trial=免费）。
+fn personal_quota_report(data: &Value) -> Option<Value> {
+    let list = data.get("list")?.as_array()?;
+    let mut paid = 0.0_f64;
+    let mut paid_total = 0.0_f64;
+    let mut paid_used = 0.0_f64;
+    let mut free = 0.0_f64;
+    let mut free_total = 0.0_f64;
+    let mut free_used = 0.0_f64;
+    let mut any = false;
+    for item in list {
+        if item["entity_type"].as_str().unwrap_or("") != "user" {
+            continue;
+        }
+        let remain = amount(item, "remain");
+        let total = amount(item, "value");
+        let used = amount(item, "consumed");
+        match item["source"].as_str().unwrap_or("") {
+            "order" => {
+                any = true;
+                paid += remain;
+                paid_total += total;
+                paid_used += used;
+            }
+            "trial" => {
+                any = true;
+                free += remain;
+                free_total += total;
+                free_used += used;
+            }
+            _ => {}
+        }
+    }
+    if !any {
+        return None;
+    }
+    let available = round2((paid + free).max(0.0));
+    let mut wallets: Vec<Value> = vec![json!({
+        "type": "token_plan",
+        "displayName": "个人额度",
+        "balance": available,
+        "balanceView": format!("{} 点", fmt_points(available)),
+        "unit": "智点",
+        "planName": "WPS CoMate 个人额度"
+    })];
+    let mut credits: Vec<Value> = Vec::new();
+    if free_total > 0.0 || free > 0.0 || free_used > 0.0 {
+        credits.push(json!({
+            "name": "免费额度",
+            "unit": "智点",
+            "total": round2(free_total),
+            "used": round2(free_used),
+            "remain": round2(free),
+            "grantReason": format!("已用 {} / 总额 {}", fmt_points(free_used), fmt_points(free_total))
+        }));
+        wallets.push(json!({
+            "type": "token_plan",
+            "displayName": "免费额度",
+            "balance": round2(free),
+            "balanceView": format!("{} 点", fmt_points(free)),
+            "unit": "智点",
+            "planName": "免费额度"
+        }));
+    }
+    if paid_total > 0.0 || paid > 0.0 || paid_used > 0.0 {
+        credits.push(json!({
+            "name": "付费额度",
+            "unit": "智点",
+            "total": round2(paid_total),
+            "used": round2(paid_used),
+            "remain": round2(paid),
+            "grantReason": format!("已用 {} / 总额 {}", fmt_points(paid_used), fmt_points(paid_total))
+        }));
+        wallets.push(json!({
+            "type": "token_plan",
+            "displayName": "付费额度",
+            "balance": round2(paid),
+            "balanceView": format!("{} 点", fmt_points(paid)),
+            "unit": "智点",
+            "planName": "付费额度"
+        }));
+    }
+    let today = data.get("today_usage").cloned().unwrap_or(Value::Null);
+    let today_used = number(today.get("free_credits")) + number(today.get("paid_credits"));
+    Some(json!({
+        "available": available,
+        "availableView": format!("可用 {} 智点", fmt_points(available)),
+        "unit": "智点",
+        "wallets": wallets,
+        "credits": credits,
+        "subscription": { "planName": "WPS CoMate", "status": Value::Null },
+        "todayUsed": round2(today_used),
+        "source": "entity_quota"
+    }))
+}
+
 pub fn query() -> agent2api_wasm_sdk::Result<Value> {
     let record = account()?;
     let sid = credentials::from_record(&record)?;
+    if let Ok(quota) = client::get(&sid.wps_sid, endpoints::PERSONAL_QUOTA_PATH) {
+        if let Some(report) = personal_quota_report(&quota) {
+            return Ok(report);
+        }
+    }
     let data = client::get(&sid.wps_sid, endpoints::USAGE_PATH)?;
 
     let mut wallets: Vec<Value> = Vec::new();
@@ -135,7 +268,7 @@ pub fn query() -> agent2api_wasm_sdk::Result<Value> {
     let available = available.max(0.0);
     Ok(json!({
         "available": available,
-        "availableView": format!("可用 {} 智点", cn(available)),
+        "availableView": format!("可用 {} 智点", fmt_points(available)),
         "unit": "智点",
         "wallets": wallets,
         "credits": credits,

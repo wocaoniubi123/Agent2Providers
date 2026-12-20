@@ -92,6 +92,21 @@ pub fn methods() -> Value {
                 "manualCallback": false,
                 "callbackInput": "url",
                 "dynamicPrompts": false
+            },
+            {
+                "methodIndex": 1,
+                "type": "api",
+                "label": "导入凭据文件",
+                "instructions": "粘贴 wps_sid 或 cookie 串，或选择凭据文件导入",
+                "prompts": [
+                    { "key": "credentialJson", "type": "text", "label": "凭据内容", "secret": true },
+                    { "key": "name", "type": "text", "label": "备注名", "optional": true }
+                ],
+                "file": { "field": "credentialJson", "accept": ".json,.txt", "maxBytes": 262144 },
+                "localOnly": false,
+                "manualCallback": false,
+                "callbackInput": "url",
+                "dynamicPrompts": false
             }
         ]
     })
